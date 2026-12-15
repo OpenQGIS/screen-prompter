@@ -485,7 +485,7 @@ export default function App() {
     }
   }, [currentIndex, currentCharOffset, isVoiceFollowing, appMode, viewMode]);
 
-  // Fetch remote server info on mount
+  // Fetch remote server info on mount and whenever pairing modal opens
   useEffect(() => {
     getRemoteInfo().then((info) => {
       if (info) {
@@ -493,7 +493,7 @@ export default function App() {
         setConnectedClients(info.connectedClients);
       }
     });
-  }, []);
+  }, [showRemoteModal]);
 
   // Sync state to LAN phone remote whenever it changes
   useEffect(() => {
