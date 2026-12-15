@@ -834,17 +834,16 @@ export default function App() {
             title="定时自动翻段 (Space)"
           >
             {isPlaying ? <Pause size={14} /> : <Play size={14} />}
-            <span>{isPlaying ? "暂停定时" : "定时提词"}</span>
+            <span>{isPlaying ? "暂停" : "定时"}</span>
           </button>
 
           <button
-            className="tool-btn"
+            className="tool-btn icon-only"
             onClick={handleStop}
             disabled={!isPlaying && !isVoiceFollowing}
-            title="停止提词与跟读"
+            title="停止提词与跟读 (Esc)"
           >
             <Square size={12} />
-            <span>停止</span>
           </button>
         </div>
 
@@ -857,13 +856,13 @@ export default function App() {
               setAppMode("edit");
             }}
           >
-            编辑文稿
+            编辑
           </button>
           <button
             className={appMode === "prompter" ? "active" : ""}
             onClick={() => setAppMode("prompter")}
           >
-            提词模式
+            提词
           </button>
         </div>
 
@@ -909,14 +908,8 @@ export default function App() {
               title="快速跳过当前段 (Tab / S / 全局 Cmd+Shift+→)"
             >
               <SkipForward size={13} />
-              <span>跳过此段</span>
+              <span>跳过</span>
             </button>
-            <div className="stepper-label">
-              <span className="stepper-sub">当前位置</span>
-              <span className="stepper-val">
-                第 {segments.length > 0 ? currentIndex + 1 : 0} 段
-              </span>
-            </div>
           </div>
         )}
 
@@ -931,14 +924,14 @@ export default function App() {
               className={!settings.recordingMode ? "active" : ""}
               onClick={() => setRecordingMode(false)}
             >
-              普通模式
+              普通
             </button>
             <button
               className={settings.recordingMode ? "active recording-active" : ""}
               onClick={() => setRecordingMode(true)}
             >
-              <Video size={12} style={{ marginRight: 4, verticalAlign: -1 }} />
-              录屏模式
+              <Video size={12} style={{ marginRight: 3, verticalAlign: -1 }} />
+              录屏
             </button>
           </div>
 
@@ -948,7 +941,7 @@ export default function App() {
               onClick={() => setShowMore((prev) => !prev)}
             >
               <SlidersHorizontal size={14} />
-              <span>更多控制</span>
+              <span>控制</span>
               <ChevronDown size={13} />
             </button>
 
