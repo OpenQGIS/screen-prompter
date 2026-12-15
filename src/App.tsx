@@ -1,0 +1,1187 @@
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import {
+  FolderOpen,
+  RotateCcw,
+  Play,
+  Pause,
+  Square,
+  ChevronUp,
+  ChevronDown,
+  EyeOff,
+  Eye,
+  SlidersHorizontal,
+  QrCode,
+  Wifi,
+  MousePointerClick,
+  Download,
+  FilePlus2,
+  Mic,
+  MicOff,
+  SkipForward,
+  Ban,
+  Undo2,
+  Pin,
+  PinOff,
+  Video,
+} from "lucide-react";
+import {
+  AppMode,
+  DEFAULT_SCRIPT,
+  PrompterSettings,
+  RemoteInfo,
+  ViewMode,
+} from "./types";
+import { parseScriptToSegments } from "./utils/parser";
+import {
+  buildScriptTokens,
+  getSegmentStartToken,
+  matchSpeechCursor,
+} from "./utils/speechMatcher";
+import {
+  clearGlobalShortcuts,
+  getRemoteInfo,
+  listenRemoteClientsChanged,
+  listenRemoteCommand,
+  listenSpeechStatus,
+  listenSpeechTranscript,
+  registerGlobalShortcuts,
+  setAlwaysOnTop,
+  setClickThrough,
+  setStealthMode,
+  startSpeechRecognition,
+  stopSpeechRecognition,
+  syncRemoteState,
+} from "./utils/tauri";
+import { RemoteModal } from "./components/RemoteModal";
+import { MoreControlsPopover } from "./components/MoreControlsPopover";
+
+const STORAGE_SCRIPT_KEY = "screen_prompter_script_v1";
+const STORAGE_TITLE_KEY = "screen_prompter_title_v1";
+const STORAGE_SETTINGS_KEY = "screen_prompter_settings_v1";
+
+const DEFAULT_SETTINGS: PrompterSettings = {
+  fontSize: 38,
+  lineHeight: 1.55,
+  opacity: 0.96,
+  autoAdvanceSeconds: 6,
+  theme: "light",
+  alwaysOnTop: false,
+  stealthMode: false,
+  clickThrough: false,
+  speechLocale: "zh-CN",
+};
+
+function loadInitialSettings(): PrompterSettings {
+  try {
+    const raw = localStorage.getItem(STORAGE_SETTINGS_KEY);
+    if (raw) {
+      return { ...DEFAULT_SETTINGS, ...JSON.parse(raw), clickThrough: false };
+    }
+  } catch {
+    // ignore
+  }
+  return DEFAULT_SETTINGS;
+}
+
+export default function App() {
+  const [docTitle, setDocTitle] = useState<string>(
+    () => localStorage.getItem(STORAGE_TITLE_KEY) || "新建文稿"
+  );
+  const [scriptText, setScriptText] = useState<string>(
+    () => localStorage.getItem(STORAGE_SCRIPT_KEY) || DEFAULT_SCRIPT
+  );
+  const [settings, setSettings] = useState<PrompterSettings>(loadInitialSettings);
+  const [appMode, setAppMode] = useState<AppMode>("prompter");
+  const [viewMode, setViewMode] = useState<ViewMode>("focus");
+  const [currentIndex, setCurrentIndex] = useState<number>(0);
+  const [isPlaying, setIsPlaying] = useState<boolean>(false);
+  const [isVoiceFollowing, setIsVoiceFollowing] = useState<boolean>(false);
+  const [voiceState, setVoiceState] = useState<string>("stopped");
+  const [liveTranscript, setLiveTranscript] = useState<string>("");
+  const [speechTokenIndex, setSpeechTokenIndex] = useState<number>(0);
+  const [showMore, setShowMore] = useState<boolean>(false);
+  const [showRemoteModal, setShowRemoteModal] = useState<boolean>(false);
+  const [remoteInfo, setRemoteInfo] = useState<RemoteInfo | null>(null);
+  const [connectedClients, setConnectedClients] = useState<number>(0);
+  const [skippedIds, setSkippedIds] = useState<Set<number>>(() => new Set());
+  const [toast, setToast] = useState<string>("");
+
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const segmentRefs = useRef<Array<HTMLDivElement | null>>([]);
+  const speechAnchorRef = useRef<HTMLSpanElement | null>(null);
+  const speechTokenRef = useRef<number>(0);
+  const toastTimerRef = useRef<number | null>(null);
+  const lastScrollTimeRef = useRef<number>(0);
+
+  const segments = useMemo(() => parseScriptToSegments(scriptText), [scriptText]);
+  const scriptTokens = useMemo(
+    () => buildScriptTokens(segments, skippedIds),
+    [segments, skippedIds]
+  );
+  const scriptTokensRef = useRef(scriptTokens);
+  scriptTokensRef.current = scriptTokens;
+
+  // Keep ref in sync with state
+  useEffect(() => {
+    speechTokenRef.current = speechTokenIndex;
+  }, [speechTokenIndex]);
+
+  // Compute char offset within current active segment for word-by-word highlighting
+  const currentCharOffset = useMemo(() => {
+    if (speechTokenIndex <= 0 || scriptTokens.length === 0) return 0;
+    const lastReadIdx = Math.min(speechTokenIndex - 1, scriptTokens.length - 1);
+    const token = scriptTokens[lastReadIdx];
+    if (!token) return 0;
+    if (token.segmentIndex === currentIndex) {
+      return token.charEnd;
+    }
+    if (token.segmentIndex > currentIndex) {
+      return segments[currentIndex]?.text.length ?? 0;
+    }
+    return 0;
+  }, [speechTokenIndex, scriptTokens, currentIndex, segments]);
+
+  const showToast = useCallback((msg: string) => {
+    setToast(msg);
+    if (toastTimerRef.current) {
+      window.clearTimeout(toastTimerRef.current);
+    }
+    toastTimerRef.current = window.setTimeout(() => setToast(""), 2400);
+  }, []);
+
+  // Jump to a specific segment and re-anchor voice token cursor to its start
+  const jumpToSegment = useCallback(
+    (targetIdx: number) => {
+      const clamped =
+        segments.length === 0
+          ? 0
+          : Math.max(0, Math.min(targetIdx, segments.length - 1));
+      setCurrentIndex(clamped);
+      const startTok = getSegmentStartToken(scriptTokensRef.current, clamped);
+      speechTokenRef.current = startTok;
+      setSpeechTokenIndex(startTok);
+    },
+    [segments.length]
+  );
+
+  // Keep currentIndex within bounds when script changes
+  useEffect(() => {
+    if (segments.length === 0) {
+      setCurrentIndex(0);
+      setSpeechTokenIndex(0);
+    } else if (currentIndex >= segments.length) {
+      jumpToSegment(segments.length - 1);
+    }
+  }, [segments.length, currentIndex, jumpToSegment]);
+
+  // Persist script, title, settings
+  useEffect(() => {
+    localStorage.setItem(STORAGE_SCRIPT_KEY, scriptText);
+  }, [scriptText]);
+
+  useEffect(() => {
+    localStorage.setItem(STORAGE_TITLE_KEY, docTitle);
+  }, [docTitle]);
+
+  useEffect(() => {
+    localStorage.setItem(STORAGE_SETTINGS_KEY, JSON.stringify(settings));
+  }, [settings]);
+
+  // Apply native window properties via Tauri
+  useEffect(() => {
+    setStealthMode(settings.stealthMode).catch(() => {});
+  }, [settings.stealthMode]);
+
+  useEffect(() => {
+    setAlwaysOnTop(settings.alwaysOnTop).catch(() => {});
+  }, [settings.alwaysOnTop]);
+
+  useEffect(() => {
+    setClickThrough(settings.clickThrough).catch(() => {});
+  }, [settings.clickThrough]);
+
+  const updateSettings = useCallback((patch: Partial<PrompterSettings>) => {
+    setSettings((prev) => ({ ...prev, ...patch }));
+  }, []);
+
+  // Voice follow controls
+  const stopVoiceFollow = useCallback(() => {
+    stopSpeechRecognition().catch(() => {});
+    setIsVoiceFollowing(false);
+    setVoiceState("stopped");
+    setLiveTranscript("");
+  }, []);
+
+  const toggleVoiceFollow = useCallback(async () => {
+    if (isVoiceFollowing) {
+      stopVoiceFollow();
+      showToast("已停止语音跟读");
+      return;
+    }
+    if (segments.length === 0) {
+      showToast("请先输入或导入提词文稿");
+      return;
+    }
+    setIsPlaying(false);
+    setAppMode("prompter");
+
+    // Re-anchor token index if currently at beginning of segment
+    const segStart = getSegmentStartToken(scriptTokensRef.current, currentIndex);
+    if (speechTokenRef.current < segStart) {
+      speechTokenRef.current = segStart;
+      setSpeechTokenIndex(segStart);
+    }
+
+    try {
+      setIsVoiceFollowing(true);
+      setVoiceState("requesting");
+      await startSpeechRecognition(settings.speechLocale);
+    } catch (err) {
+      setIsVoiceFollowing(false);
+      setVoiceState("error");
+      showToast(String(err));
+    }
+  }, [
+    isVoiceFollowing,
+    stopVoiceFollow,
+    segments.length,
+    currentIndex,
+    settings.speechLocale,
+    showToast,
+  ]);
+
+  // Stop speech recognition cleanly on unmount
+  useEffect(() => {
+    return () => {
+      stopSpeechRecognition().catch(() => {});
+    };
+  }, []);
+
+  // Restart speech recognition when locale changes while active
+  useEffect(() => {
+    if (!isVoiceFollowing) return;
+    startSpeechRecognition(settings.speechLocale).catch(() => {});
+  }, [settings.speechLocale, isVoiceFollowing]);
+
+  // Listen to native macOS SFSpeechRecognizer events
+  useEffect(() => {
+    let unlistenTranscript: (() => void) | undefined;
+    let unlistenStatus: (() => void) | undefined;
+
+    listenSpeechTranscript((ev) => {
+      const text = ev.text.trim();
+      if (!text) return;
+      setLiveTranscript(text.slice(-18));
+
+      const tokens = scriptTokensRef.current;
+      const prevCursor = speechTokenRef.current;
+      const nextCursor = matchSpeechCursor(tokens, prevCursor, text);
+
+      if (nextCursor > prevCursor) {
+        speechTokenRef.current = nextCursor;
+        setSpeechTokenIndex(nextCursor);
+
+        // Advance active segment as soon as we cross into the next segment
+        const activeToken =
+          tokens[Math.min(nextCursor, tokens.length - 1)] ||
+          tokens[tokens.length - 1];
+        if (activeToken) {
+          setCurrentIndex(activeToken.segmentIndex);
+        }
+      }
+    }).then((fn) => {
+      unlistenTranscript = fn;
+    });
+
+    listenSpeechStatus((ev) => {
+      setVoiceState(ev.state);
+      if (ev.state === "error") {
+        setIsVoiceFollowing(false);
+        if (ev.message) showToast(ev.message);
+      } else if (ev.state === "listening") {
+        setIsVoiceFollowing(true);
+      } else if (ev.state === "stopped") {
+        setIsVoiceFollowing(false);
+      }
+    }).then((fn) => {
+      unlistenStatus = fn;
+    });
+
+    return () => {
+      unlistenTranscript?.();
+      unlistenStatus?.();
+    };
+  }, [showToast]);
+
+  // Find next/prev non-skipped segment index
+  const findNextActiveIndex = useCallback(
+    (fromIdx: number, skipped: Set<number> = skippedIds): number => {
+      for (let i = fromIdx + 1; i < segments.length; i++) {
+        if (!skipped.has(segments[i].id)) return i;
+      }
+      return Math.min(fromIdx, Math.max(0, segments.length - 1));
+    },
+    [segments, skippedIds]
+  );
+
+  const findPrevActiveIndex = useCallback(
+    (fromIdx: number, skipped: Set<number> = skippedIds): number => {
+      for (let i = fromIdx - 1; i >= 0; i--) {
+        if (!skipped.has(segments[i].id)) return i;
+      }
+      return Math.max(0, fromIdx);
+    },
+    [segments, skippedIds]
+  );
+
+  // Navigation actions
+  const goNext = useCallback(() => {
+    const nextIdx = findNextActiveIndex(currentIndex);
+    jumpToSegment(nextIdx);
+  }, [currentIndex, findNextActiveIndex, jumpToSegment]);
+
+  const goPrev = useCallback(() => {
+    const prevIdx = findPrevActiveIndex(currentIndex);
+    jumpToSegment(prevIdx);
+  }, [currentIndex, findPrevActiveIndex, jumpToSegment]);
+
+  // Toggle skip flag for any segment (before or during recording)
+  const toggleSkipSegment = useCallback(
+    (segIdx: number) => {
+      const seg = segments[segIdx];
+      if (!seg) return;
+      setSkippedIds((prev) => {
+        const next = new Set(prev);
+        if (next.has(seg.id)) {
+          next.delete(seg.id);
+          showToast(`已恢复第 ${segIdx + 1} 段`);
+        } else {
+          next.add(seg.id);
+          showToast(`已标记跳过第 ${segIdx + 1} 段`);
+          if (segIdx === currentIndex) {
+            const target = findNextActiveIndex(segIdx, next);
+            if (target !== segIdx) {
+              setCurrentIndex(target);
+              const nextTokens = buildScriptTokens(segments, next);
+              const startTok = getSegmentStartToken(nextTokens, target);
+              speechTokenRef.current = startTok;
+              setSpeechTokenIndex(startTok);
+            }
+          }
+        }
+        return next;
+      });
+    },
+    [segments, currentIndex, findNextActiveIndex, showToast]
+  );
+
+  // One-click quick skip of current paragraph during live recording
+  const skipCurrentSegment = useCallback(() => {
+    if (segments.length === 0) return;
+    const target = findNextActiveIndex(currentIndex);
+    if (target === currentIndex) {
+      showToast("已经是最后一段");
+      return;
+    }
+    jumpToSegment(target);
+    showToast(`已跳过，定位到第 ${target + 1} 段`);
+  }, [segments.length, currentIndex, findNextActiveIndex, jumpToSegment, showToast]);
+
+  const handleReset = useCallback(() => {
+    setIsPlaying(false);
+    const firstActive = findNextActiveIndex(-1);
+    jumpToSegment(firstActive);
+    showToast(`已回到第 ${firstActive + 1} 段`);
+  }, [findNextActiveIndex, jumpToSegment, showToast]);
+
+  const handleStop = useCallback(() => {
+    setIsPlaying(false);
+    if (isVoiceFollowing) {
+      stopVoiceFollow();
+    }
+  }, [isVoiceFollowing, stopVoiceFollow]);
+
+  const handleTogglePlay = useCallback(() => {
+    if (segments.length === 0) return;
+    if (isVoiceFollowing) {
+      stopVoiceFollow();
+    }
+    setAppMode("prompter");
+    setIsPlaying((prev) => !prev);
+  }, [segments.length, isVoiceFollowing, stopVoiceFollow]);
+
+  const handleToggleStealth = useCallback(() => {
+    setSettings((prev) => {
+      const next = !prev.stealthMode;
+      showToast(next ? "已开启录屏隐身（仅自己可见）" : "已关闭录屏隐身");
+      return { ...prev, stealthMode: next };
+    });
+  }, [showToast]);
+
+  const handleTogglePin = useCallback(() => {
+    setSettings((prev) => {
+      const next = !prev.alwaysOnTop;
+      showToast(next ? "已置顶窗口" : "已取消置顶（普通窗口）");
+      return { ...prev, alwaysOnTop: next };
+    });
+  }, [showToast]);
+
+  const isRecordingMode = settings.alwaysOnTop && settings.stealthMode;
+
+  const setRecordingMode = useCallback(
+    (enabled: boolean) => {
+      if (enabled) {
+        setAppMode("prompter");
+        setSettings((prev) => ({
+          ...prev,
+          alwaysOnTop: true,
+          stealthMode: true,
+        }));
+        showToast("已进入录屏模式（窗口置顶 + 录屏隐身）");
+      } else {
+        setSettings((prev) => ({
+          ...prev,
+          alwaysOnTop: false,
+          stealthMode: false,
+          clickThrough: false,
+        }));
+        showToast("已切回普通模式（不置顶、可正常截屏与切换窗口）");
+      }
+    },
+    [showToast]
+  );
+
+  const handleToggleClickThrough = useCallback(() => {
+    setSettings((prev) => {
+      const next = !prev.clickThrough;
+      showToast(
+        next
+          ? "已开启鼠标穿透（按 Cmd/Ctrl+Shift+P 恢复）"
+          : "已恢复窗口点击"
+      );
+      return { ...prev, clickThrough: next };
+    });
+  }, [showToast]);
+
+  // Auto-advance timer when timed play is active
+  useEffect(() => {
+    if (!isPlaying || appMode !== "prompter" || segments.length === 0) return;
+    const id = window.setInterval(() => {
+      setCurrentIndex((prev) => {
+        if (prev >= segments.length - 1) {
+          setIsPlaying(false);
+          return prev;
+        }
+        const next = prev + 1;
+        const startTok = getSegmentStartToken(scriptTokensRef.current, next);
+        speechTokenRef.current = startTok;
+        setSpeechTokenIndex(startTok);
+        return next;
+      });
+    }, settings.autoAdvanceSeconds * 1000);
+    return () => window.clearInterval(id);
+  }, [isPlaying, appMode, segments.length, settings.autoAdvanceSeconds]);
+
+  // Smooth scroll: during voice following, track the live word anchor; otherwise track active segment
+  useEffect(() => {
+    if (appMode !== "prompter") return;
+    const now = Date.now();
+    if (isVoiceFollowing && speechAnchorRef.current) {
+      // Throttle smooth scroll slightly so it glides smoothly without jitter
+      if (now - lastScrollTimeRef.current > 240) {
+        lastScrollTimeRef.current = now;
+        speechAnchorRef.current.scrollIntoView({
+          behavior: "smooth",
+          block: "center",
+        });
+      }
+      return;
+    }
+    const el = segmentRefs.current[currentIndex];
+    if (el) {
+      el.scrollIntoView({ behavior: "smooth", block: "center" });
+    }
+  }, [currentIndex, currentCharOffset, isVoiceFollowing, appMode, viewMode]);
+
+  // Fetch remote server info on mount
+  useEffect(() => {
+    getRemoteInfo().then((info) => {
+      if (info) {
+        setRemoteInfo(info);
+        setConnectedClients(info.connectedClients);
+      }
+    });
+  }, []);
+
+  // Sync state to LAN phone remote whenever it changes
+  useEffect(() => {
+    const currentText = segments[currentIndex]?.text || "";
+    const nextText = segments[currentIndex + 1]?.text || "";
+    syncRemoteState({
+      title: docTitle,
+      currentIndex,
+      totalSegments: segments.length,
+      isPlaying: isPlaying || isVoiceFollowing,
+      stealthMode: settings.stealthMode,
+      clickThrough: settings.clickThrough,
+      currentText,
+      nextText,
+    });
+  }, [
+    docTitle,
+    currentIndex,
+    segments,
+    isPlaying,
+    isVoiceFollowing,
+    settings.stealthMode,
+    settings.clickThrough,
+  ]);
+
+  // Listen to LAN remote commands & client count
+  const handlersRef = useRef({
+    goNext,
+    goPrev,
+    skipCurrentSegment,
+    handleTogglePlay,
+    handleStop,
+    handleReset,
+    jumpToSegment,
+    handleToggleStealth,
+    handleTogglePin,
+    handleToggleClickThrough,
+  });
+  handlersRef.current = {
+    goNext,
+    goPrev,
+    skipCurrentSegment,
+    handleTogglePlay,
+    handleStop,
+    handleReset,
+    jumpToSegment,
+    handleToggleStealth,
+    handleTogglePin,
+    handleToggleClickThrough,
+  };
+
+  useEffect(() => {
+    let unlistenCmd: (() => void) | undefined;
+    let unlistenClients: (() => void) | undefined;
+
+    listenRemoteCommand((cmd) => {
+      switch (cmd.action) {
+        case "next":
+          handlersRef.current.goNext();
+          break;
+        case "prev":
+          handlersRef.current.goPrev();
+          break;
+        case "toggle_play":
+          handlersRef.current.handleTogglePlay();
+          break;
+        case "stop":
+          handlersRef.current.handleStop();
+          break;
+        case "reset":
+          handlersRef.current.handleReset();
+          break;
+        case "goto":
+          if (typeof cmd.index === "number") {
+            handlersRef.current.jumpToSegment(cmd.index);
+          }
+          break;
+        case "toggle_stealth":
+          handlersRef.current.handleToggleStealth();
+          break;
+        case "toggle_click_through":
+          handlersRef.current.handleToggleClickThrough();
+          break;
+      }
+    }).then((fn) => {
+      unlistenCmd = fn;
+    });
+
+    listenRemoteClientsChanged((count) => {
+      setConnectedClients(count);
+    }).then((fn) => {
+      unlistenClients = fn;
+    });
+
+    return () => {
+      unlistenCmd?.();
+      unlistenClients?.();
+    };
+  }, []);
+
+  // Register global shortcuts (works even when another app is focused)
+  useEffect(() => {
+    registerGlobalShortcuts({
+      onNext: () => handlersRef.current.goNext(),
+      onPrev: () => handlersRef.current.goPrev(),
+      onSkip: () => handlersRef.current.skipCurrentSegment(),
+      onTogglePlay: () => handlersRef.current.handleTogglePlay(),
+      onToggleStealth: () => handlersRef.current.handleToggleStealth(),
+      onTogglePin: () => handlersRef.current.handleTogglePin(),
+      onToggleClickThrough: () => handlersRef.current.handleToggleClickThrough(),
+    });
+    return () => {
+      clearGlobalShortcuts();
+    };
+  }, []);
+
+  // Local keyboard shortcuts inside prompter mode
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (appMode === "edit" || showRemoteModal) return;
+      if (
+        e.target instanceof HTMLInputElement ||
+        e.target instanceof HTMLTextAreaElement
+      ) {
+        return;
+      }
+      if (e.key === "ArrowDown" || e.key === "j" || e.key === "PageDown") {
+        e.preventDefault();
+        goNext();
+      } else if (e.key === "ArrowUp" || e.key === "k" || e.key === "PageUp") {
+        e.preventDefault();
+        goPrev();
+      } else if (e.key === "Tab" || e.key === "s" || e.key === "S") {
+        e.preventDefault();
+        skipCurrentSegment();
+      } else if (e.key === " ") {
+        e.preventDefault();
+        handleTogglePlay();
+      } else if (e.key === "Escape") {
+        setShowMore(false);
+        handleStop();
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [
+    appMode,
+    showRemoteModal,
+    goNext,
+    goPrev,
+    skipCurrentSegment,
+    handleTogglePlay,
+    handleStop,
+  ]);
+
+  // File import (.txt / .md)
+  const handleFileChange = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    const reader = new FileReader();
+    reader.onload = () => {
+      const content = typeof reader.result === "string" ? reader.result : "";
+      setScriptText(content);
+      setDocTitle(file.name.replace(/\.(txt|md|markdown)$/i, ""));
+      setCurrentIndex(0);
+      setSpeechTokenIndex(0);
+      setSkippedIds(new Set());
+      setIsPlaying(false);
+      setAppMode("prompter");
+      showToast(`已导入：${file.name}`);
+    };
+    reader.readAsText(file, "utf-8");
+    e.target.value = "";
+  };
+
+  // Drag-and-drop file import
+  const handleDrop = (e: React.DragEvent) => {
+    e.preventDefault();
+    const file = e.dataTransfer.files?.[0];
+    if (!file) return;
+    const reader = new FileReader();
+    reader.onload = () => {
+      const content = typeof reader.result === "string" ? reader.result : "";
+      setScriptText(content);
+      setDocTitle(file.name.replace(/\.(txt|md|markdown)$/i, ""));
+      setCurrentIndex(0);
+      setSpeechTokenIndex(0);
+      setSkippedIds(new Set());
+      setIsPlaying(false);
+      setAppMode("prompter");
+      showToast(`已导入：${file.name}`);
+    };
+    reader.readAsText(file, "utf-8");
+  };
+
+  const handleNewFile = () => {
+    stopVoiceFollow();
+    setDocTitle("新建文稿");
+    setScriptText("");
+    setCurrentIndex(0);
+    setSpeechTokenIndex(0);
+    setIsPlaying(false);
+    setAppMode("edit");
+  };
+
+  const handleExport = () => {
+    const blob = new Blob([scriptText], { type: "text/markdown;charset=utf-8" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = `${docTitle || "提词稿"}.md`;
+    a.click();
+    URL.revokeObjectURL(url);
+  };
+
+  const bgStyle: React.CSSProperties = useMemo(() => {
+    if (settings.theme === "dark") {
+      return { backgroundColor: `rgba(18, 20, 26, ${settings.opacity})` };
+    }
+    if (settings.theme === "glass") {
+      return {
+        backgroundColor: `rgba(250, 251, 253, ${Math.min(settings.opacity, 0.78)})`,
+        backdropFilter: "blur(18px)",
+      };
+    }
+    return { backgroundColor: `rgba(255, 255, 255, ${settings.opacity})` };
+  }, [settings.theme, settings.opacity]);
+
+  return (
+    <div
+      className={`app-shell theme-${settings.theme}`}
+      style={bgStyle}
+      onClick={() => showMore && setShowMore(false)}
+      onDragOver={(e) => e.preventDefault()}
+      onDrop={handleDrop}
+    >
+      {/* Hidden file input */}
+      <input
+        ref={fileInputRef}
+        type="file"
+        accept=".txt,.md,.markdown,text/plain,text/markdown"
+        style={{ display: "none" }}
+        onChange={handleFileChange}
+      />
+
+      {/* Top Info Bar */}
+      <header className="top-bar">
+        <div className="top-left">
+          <span className="doc-name" title={docTitle}>
+            {docTitle}
+          </span>
+          {isVoiceFollowing && (
+            <span className="voice-live-pill">
+              <span className="pulse-dot" />
+              <span>
+                {voiceState === "requesting"
+                  ? "正在启动语音识别..."
+                  : liveTranscript
+                    ? `识别中：${liveTranscript}`
+                    : "语音跟读中，请开始朗读..."}
+              </span>
+            </span>
+          )}
+          {settings.clickThrough && (
+            <span className="status-pill warn">
+              <MousePointerClick size={12} />
+              鼠标穿透中（Cmd/Ctrl+Shift+P 恢复）
+            </span>
+          )}
+        </div>
+
+        <div className="top-right">
+          <span className="segment-counter">
+            第 {segments.length > 0 ? currentIndex + 1 : 0}/{segments.length} 段
+          </span>
+
+          <div
+            className={`remote-pill ${connectedClients > 0 ? "connected" : ""}`}
+            title="局域网手机遥控连接状态"
+          >
+            <Wifi size={12} />
+            <span>
+              {connectedClients > 0
+                ? `遥控已连 (${connectedClients})`
+                : "Remote 未连接"}
+            </span>
+          </div>
+
+          <button
+            className="pair-btn"
+            onClick={() => setShowRemoteModal(true)}
+            title="扫码用手机遥控翻页"
+          >
+            <QrCode size={13} />
+            <span>配对手机</span>
+          </button>
+        </div>
+      </header>
+
+      {/* Main Toolbar */}
+      <div className="toolbar">
+        <div className="toolbar-group">
+          <button
+            className="tool-btn"
+            onClick={() => fileInputRef.current?.click()}
+            title="打开本地 TXT / Markdown 文稿"
+          >
+            <FolderOpen size={14} />
+            <span>打开</span>
+          </button>
+          <button
+            className="tool-btn"
+            onClick={handleNewFile}
+            title="新建空白文稿"
+          >
+            <FilePlus2 size={14} />
+            <span>新建</span>
+          </button>
+          <button
+            className="tool-btn icon-only"
+            onClick={handleReset}
+            title="回到第 1 段"
+          >
+            <RotateCcw size={14} />
+          </button>
+        </div>
+
+        <div className="toolbar-group">
+          <button
+            className={`tool-btn voice-btn ${isVoiceFollowing ? "listening" : ""}`}
+            onClick={toggleVoiceFollow}
+            title="开启 macOS 原生语音识别，说到哪逐字变灰并自动平滑滚动"
+          >
+            {isVoiceFollowing ? <MicOff size={14} /> : <Mic size={14} />}
+            <span>{isVoiceFollowing ? "停止跟读" : "语音跟读"}</span>
+          </button>
+
+          <button
+            className={`tool-btn primary-toggle ${isPlaying ? "playing" : ""}`}
+            onClick={handleTogglePlay}
+            title="定时自动翻段 (Space)"
+          >
+            {isPlaying ? <Pause size={14} /> : <Play size={14} />}
+            <span>{isPlaying ? "暂停定时" : "定时提词"}</span>
+          </button>
+
+          <button
+            className="tool-btn"
+            onClick={handleStop}
+            disabled={!isPlaying && !isVoiceFollowing}
+            title="停止提词与跟读"
+          >
+            <Square size={12} />
+            <span>停止</span>
+          </button>
+        </div>
+
+        <div className="segmented">
+          <button
+            className={appMode === "edit" ? "active" : ""}
+            onClick={() => {
+              setIsPlaying(false);
+              stopVoiceFollow();
+              setAppMode("edit");
+            }}
+          >
+            编辑文稿
+          </button>
+          <button
+            className={appMode === "prompter" ? "active" : ""}
+            onClick={() => setAppMode("prompter")}
+          >
+            提词模式
+          </button>
+        </div>
+
+        {appMode === "prompter" && (
+          <div className="segmented">
+            <button
+              className={viewMode === "focus" ? "active" : ""}
+              onClick={() => setViewMode("focus")}
+            >
+              聚焦
+            </button>
+            <button
+              className={viewMode === "outline" ? "active" : ""}
+              onClick={() => setViewMode("outline")}
+            >
+              对照
+            </button>
+          </div>
+        )}
+
+        {appMode === "prompter" && (
+          <div className="stepper-group">
+            <button
+              className="stepper-btn"
+              onClick={goPrev}
+              disabled={currentIndex <= 0}
+              title="上一段 (↑)"
+            >
+              <ChevronUp size={15} />
+            </button>
+            <button
+              className="stepper-btn"
+              onClick={goNext}
+              disabled={currentIndex >= segments.length - 1}
+              title="下一段 (↓)"
+            >
+              <ChevronDown size={15} />
+            </button>
+            <button
+              className="tool-btn skip-btn"
+              onClick={skipCurrentSegment}
+              disabled={currentIndex >= segments.length - 1}
+              title="快速跳过当前段 (Tab / S / 全局 Cmd+Shift+→)"
+            >
+              <SkipForward size={13} />
+              <span>跳过此段</span>
+            </button>
+            <div className="stepper-label">
+              <span className="stepper-sub">当前位置</span>
+              <span className="stepper-val">
+                第 {segments.length > 0 ? currentIndex + 1 : 0} 段
+              </span>
+            </div>
+          </div>
+        )}
+
+        <div className="toolbar-spacer" />
+
+        <div className="toolbar-group right-controls">
+          <div
+            className="segmented mode-pill-group"
+            title="录屏模式：自动开启置顶+录屏隐身；普通模式：取消置顶，像普通软件一样切换"
+          >
+            <button
+              className={!isRecordingMode ? "active" : ""}
+              onClick={() => setRecordingMode(false)}
+            >
+              普通模式
+            </button>
+            <button
+              className={isRecordingMode ? "active recording-active" : ""}
+              onClick={() => setRecordingMode(true)}
+            >
+              <Video size={12} style={{ marginRight: 4, verticalAlign: -1 }} />
+              录屏模式
+            </button>
+          </div>
+
+          <button
+            className={`pin-btn ${settings.alwaysOnTop ? "active" : ""}`}
+            onClick={handleTogglePin}
+            title={
+              settings.alwaysOnTop
+                ? "当前已置顶，点击取消置顶 (Cmd/Ctrl+Shift+T)"
+                : "当前未置顶，点击置顶窗口 (Cmd/Ctrl+Shift+T)"
+            }
+          >
+            {settings.alwaysOnTop ? <Pin size={14} /> : <PinOff size={14} />}
+            <span>{settings.alwaysOnTop ? "已置顶" : "不置顶"}</span>
+          </button>
+
+          <button
+            className={`stealth-btn ${settings.stealthMode ? "active" : ""}`}
+            onClick={handleToggleStealth}
+            title="开启后，OBS / 系统录屏 / 会议投屏均无法捕捉本窗口 (Cmd/Ctrl+Shift+H)"
+          >
+            {settings.stealthMode ? <EyeOff size={14} /> : <Eye size={14} />}
+            <span>{settings.stealthMode ? "隐身" : "可见"}</span>
+          </button>
+
+          <div className="more-wrapper" onClick={(e) => e.stopPropagation()}>
+            <button
+              className={`tool-btn ${showMore ? "active-btn" : ""}`}
+              onClick={() => setShowMore((prev) => !prev)}
+            >
+              <SlidersHorizontal size={14} />
+              <span>更多控制</span>
+              <ChevronDown size={13} />
+            </button>
+
+            <MoreControlsPopover
+              open={showMore}
+              settings={settings}
+              onUpdate={updateSettings}
+            />
+          </div>
+        </div>
+      </div>
+
+      {/* Main Content Area */}
+      <main className="main-area">
+        {appMode === "edit" ? (
+          <div className="editor-container">
+            <div className="editor-header">
+              <input
+                className="title-input"
+                value={docTitle}
+                onChange={(e) => setDocTitle(e.target.value)}
+                placeholder="输入文稿标题..."
+              />
+              <div className="editor-actions">
+                <button className="tool-btn" onClick={handleExport}>
+                  <Download size={14} />
+                  <span>导出 .md</span>
+                </button>
+                <button
+                  className="tool-btn primary-solid"
+                  onClick={() => setAppMode("prompter")}
+                >
+                  完成并进入提词模式
+                </button>
+              </div>
+            </div>
+            <textarea
+              className="script-textarea"
+              value={scriptText}
+              onChange={(e) => setScriptText(e.target.value)}
+              placeholder="在此粘贴或编写你的提词稿，用空行（按两次回车）分隔不同段落；也支持直接把 .txt / .md 文件拖进窗口..."
+              spellCheck={false}
+            />
+            <div className="editor-footer">
+              <span>
+                共 {segments.length} 段 · {scriptText.length} 字 · 用「空行」自动分段
+              </span>
+            </div>
+          </div>
+        ) : (
+          <div className={`prompter-layout mode-${viewMode}`}>
+            {viewMode === "outline" && (
+              <aside className="outline-sidebar">
+                <div className="outline-title">段落大纲 ({segments.length})</div>
+                <div className="outline-list">
+                  {segments.map((seg, idx) => {
+                    const isSkipped = skippedIds.has(seg.id);
+                    return (
+                      <button
+                        key={seg.id}
+                        className={`outline-item ${
+                          isSkipped
+                            ? "past"
+                            : idx === currentIndex
+                              ? "active"
+                              : idx < currentIndex
+                                ? "past"
+                                : ""
+                        }`}
+                        style={
+                          isSkipped
+                            ? { textDecoration: "line-through", opacity: 0.45 }
+                            : undefined
+                        }
+                        onClick={() => {
+                          if (!isSkipped) jumpToSegment(idx);
+                        }}
+                      >
+                        <span className="outline-num">{idx + 1}</span>
+                        <span className="outline-preview">{seg.text}</span>
+                      </button>
+                    );
+                  })}
+                </div>
+              </aside>
+            )}
+
+            <section className="prompter-canvas">
+              {segments.length === 0 ? (
+                <div className="empty-state">
+                  <p>当前文稿为空</p>
+                  <button
+                    className="tool-btn primary-solid"
+                    onClick={() => setAppMode("edit")}
+                  >
+                    去编辑或粘贴文稿
+                  </button>
+                </div>
+              ) : (
+                <div
+                  className="segments-wrapper"
+                  style={{
+                    fontSize: `${settings.fontSize}px`,
+                    lineHeight: settings.lineHeight,
+                  }}
+                >
+                  {segments.map((seg, idx) => {
+                    const isSkipped = skippedIds.has(seg.id);
+                    const isCurrent = idx === currentIndex && !isSkipped;
+                    const stateClass = isSkipped
+                      ? "is-skipped"
+                      : isCurrent
+                        ? "is-current"
+                        : idx < currentIndex
+                          ? "is-past"
+                          : "is-upcoming";
+
+                    return (
+                      <div
+                        key={seg.id}
+                        ref={(el) => {
+                          segmentRefs.current[idx] = el;
+                        }}
+                        className={`segment-block ${stateClass} ${
+                          seg.isCueLabel ? "is-cue-label" : ""
+                        }`}
+                        onClick={() => {
+                          if (!isSkipped) jumpToSegment(idx);
+                        }}
+                      >
+                        <button
+                          className={`seg-skip-chip ${isSkipped ? "restorable" : ""}`}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            toggleSkipSegment(idx);
+                          }}
+                          title={
+                            isSkipped
+                              ? "恢复朗读此段"
+                              : "标记跳过此段（跟读和翻页会自动略过）"
+                          }
+                        >
+                          {isSkipped ? (
+                            <>
+                              <Undo2 size={12} />
+                              <span>恢复</span>
+                            </>
+                          ) : (
+                            <>
+                              <Ban size={12} />
+                              <span>不读</span>
+                            </>
+                          )}
+                        </button>
+
+                        {isCurrent && currentCharOffset > 0 ? (
+                          <>
+                            <span className="spoken-prefix">
+                              {seg.text.slice(0, currentCharOffset)}
+                            </span>
+                            <span
+                              ref={speechAnchorRef}
+                              className="speech-anchor"
+                            />
+                            <span className="unspoken-rest">
+                              {seg.text.slice(currentCharOffset)}
+                            </span>
+                          </>
+                        ) : (
+                          seg.text
+                        )}
+                      </div>
+                    );
+                  })}
+                  <div className="bottom-spacer" />
+                </div>
+              )}
+            </section>
+          </div>
+        )}
+      </main>
+
+      {toast && <div className="toast-pill">{toast}</div>}
+
+      <RemoteModal
+        open={showRemoteModal}
+        onClose={() => setShowRemoteModal(false)}
+        remoteInfo={remoteInfo}
+        connectedClients={connectedClients}
+      />
+    </div>
+  );
+}
