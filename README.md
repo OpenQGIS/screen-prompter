@@ -17,8 +17,7 @@
     - `Cmd/Ctrl + Shift + ↓` / `↑`：下一段 / 上一段
     - `Cmd/Ctrl + Shift + →`：快速跳过当前段
     - `Cmd/Ctrl + Shift + Space`：开始 / 暂停定时提词
-    - `Cmd/Ctrl + Shift + H`：切换录屏隐身
-    - `Cmd/Ctrl + Shift + T`：切换窗口置顶
+    - `Cmd/Ctrl + Shift + R`：一键切换「普通模式 / 录屏模式」
     - `Cmd/Ctrl + Shift + P`：切换鼠标穿透
 - **手机扫码遥控（局域网免 App）**：
   - 内置轻量 HTTP + SSE 实时同步服务，点击右上角「配对手机」，iPhone / 安卓扫码即可无线翻页并实时查看当前/下一段台词。

@@ -45,8 +45,7 @@ export interface PrompterSettings {
   opacity: number;
   autoAdvanceSeconds: number;
   theme: ThemeMode;
-  alwaysOnTop: boolean;
-  stealthMode: boolean;
+  recordingMode: boolean;
   clickThrough: boolean;
   speechLocale: SpeechLocale;
 }

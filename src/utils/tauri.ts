@@ -122,8 +122,7 @@ export interface GlobalShortcutHandlers {
   onPrev: () => void;
   onSkip: () => void;
   onTogglePlay: () => void;
-  onToggleStealth: () => void;
-  onTogglePin: () => void;
+  onToggleRecordingMode: () => void;
   onToggleClickThrough: () => void;
 }
 
@@ -138,8 +137,7 @@ export async function registerGlobalShortcuts(
       ["CommandOrControl+Shift+Up", handlers.onPrev],
       ["CommandOrControl+Shift+Right", handlers.onSkip],
       ["CommandOrControl+Shift+Space", handlers.onTogglePlay],
-      ["CommandOrControl+Shift+H", handlers.onToggleStealth],
-      ["CommandOrControl+Shift+T", handlers.onTogglePin],
+      ["CommandOrControl+Shift+R", handlers.onToggleRecordingMode],
       ["CommandOrControl+Shift+P", handlers.onToggleClickThrough],
     ];
     for (const [shortcut, fn] of pairs) {

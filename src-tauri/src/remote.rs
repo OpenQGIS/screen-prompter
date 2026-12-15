@@ -426,7 +426,7 @@ const REMOTE_HTML: &str = r#"<!doctype html>
 
   <div class="sub-row">
     <button class="sub-btn" onclick="send('reset')">回到开头</button>
-    <button id="stealthBtn" class="sub-btn" onclick="send('toggle_stealth')">录屏隐身</button>
+    <button id="stealthBtn" class="sub-btn" onclick="send('toggle_stealth')">录屏模式</button>
     <button id="clickBtn" class="sub-btn" onclick="send('toggle_click_through')">鼠标穿透</button>
   </div>
 

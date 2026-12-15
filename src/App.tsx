@@ -7,8 +7,6 @@ import {
   Square,
   ChevronUp,
   ChevronDown,
-  EyeOff,
-  Eye,
   SlidersHorizontal,
   QrCode,
   Wifi,
@@ -20,8 +18,6 @@ import {
   SkipForward,
   Ban,
   Undo2,
-  Pin,
-  PinOff,
   Video,
 } from "lucide-react";
 import {
@@ -65,8 +61,7 @@ const DEFAULT_SETTINGS: PrompterSettings = {
   opacity: 0.96,
   autoAdvanceSeconds: 6,
   theme: "light",
-  alwaysOnTop: false,
-  stealthMode: false,
+  recordingMode: false,
   clickThrough: false,
   speechLocale: "zh-CN",
 };
@@ -75,7 +70,13 @@ function loadInitialSettings(): PrompterSettings {
   try {
     const raw = localStorage.getItem(STORAGE_SETTINGS_KEY);
     if (raw) {
-      return { ...DEFAULT_SETTINGS, ...JSON.parse(raw), clickThrough: false };
+      const parsed = JSON.parse(raw);
+      return {
+        ...DEFAULT_SETTINGS,
+        ...parsed,
+        recordingMode: Boolean(parsed.recordingMode),
+        clickThrough: false,
+      };
     }
   } catch {
     // ignore
@@ -187,14 +188,11 @@ export default function App() {
     localStorage.setItem(STORAGE_SETTINGS_KEY, JSON.stringify(settings));
   }, [settings]);
 
-  // Apply native window properties via Tauri
+  // Apply native window properties via Tauri (Recording Mode = Always on Top + Stealth)
   useEffect(() => {
-    setStealthMode(settings.stealthMode).catch(() => {});
-  }, [settings.stealthMode]);
-
-  useEffect(() => {
-    setAlwaysOnTop(settings.alwaysOnTop).catch(() => {});
-  }, [settings.alwaysOnTop]);
+    setStealthMode(settings.recordingMode).catch(() => {});
+    setAlwaysOnTop(settings.recordingMode).catch(() => {});
+  }, [settings.recordingMode]);
 
   useEffect(() => {
     setClickThrough(settings.clickThrough).catch(() => {});
@@ -410,46 +408,30 @@ export default function App() {
     setIsPlaying((prev) => !prev);
   }, [segments.length, isVoiceFollowing, stopVoiceFollow]);
 
-  const handleToggleStealth = useCallback(() => {
-    setSettings((prev) => {
-      const next = !prev.stealthMode;
-      showToast(next ? "已开启录屏隐身（仅自己可见）" : "已关闭录屏隐身");
-      return { ...prev, stealthMode: next };
-    });
-  }, [showToast]);
-
-  const handleTogglePin = useCallback(() => {
-    setSettings((prev) => {
-      const next = !prev.alwaysOnTop;
-      showToast(next ? "已置顶窗口" : "已取消置顶（普通窗口）");
-      return { ...prev, alwaysOnTop: next };
-    });
-  }, [showToast]);
-
-  const isRecordingMode = settings.alwaysOnTop && settings.stealthMode;
-
   const setRecordingMode = useCallback(
     (enabled: boolean) => {
       if (enabled) {
         setAppMode("prompter");
         setSettings((prev) => ({
           ...prev,
-          alwaysOnTop: true,
-          stealthMode: true,
+          recordingMode: true,
         }));
-        showToast("已进入录屏模式（窗口置顶 + 录屏隐身）");
+        showToast("已进入录屏模式（自动置顶 + 防截屏/防录屏）");
       } else {
         setSettings((prev) => ({
           ...prev,
-          alwaysOnTop: false,
-          stealthMode: false,
+          recordingMode: false,
           clickThrough: false,
         }));
-        showToast("已切回普通模式（不置顶、可正常截屏与切换窗口）");
+        showToast("已切回普通模式（正常软件状态，不置顶、可截屏）");
       }
     },
     [showToast]
   );
+
+  const handleToggleRecordingMode = useCallback(() => {
+    setRecordingMode(!settings.recordingMode);
+  }, [settings.recordingMode, setRecordingMode]);
 
   const handleToggleClickThrough = useCallback(() => {
     setSettings((prev) => {
@@ -522,7 +504,7 @@ export default function App() {
       currentIndex,
       totalSegments: segments.length,
       isPlaying: isPlaying || isVoiceFollowing,
-      stealthMode: settings.stealthMode,
+      stealthMode: settings.recordingMode,
       clickThrough: settings.clickThrough,
       currentText,
       nextText,
@@ -533,7 +515,7 @@ export default function App() {
     segments,
     isPlaying,
     isVoiceFollowing,
-    settings.stealthMode,
+    settings.recordingMode,
     settings.clickThrough,
   ]);
 
@@ -546,8 +528,7 @@ export default function App() {
     handleStop,
     handleReset,
     jumpToSegment,
-    handleToggleStealth,
-    handleTogglePin,
+    handleToggleRecordingMode,
     handleToggleClickThrough,
   });
   handlersRef.current = {
@@ -558,8 +539,7 @@ export default function App() {
     handleStop,
     handleReset,
     jumpToSegment,
-    handleToggleStealth,
-    handleTogglePin,
+    handleToggleRecordingMode,
     handleToggleClickThrough,
   };
 
@@ -590,7 +570,7 @@ export default function App() {
           }
           break;
         case "toggle_stealth":
-          handlersRef.current.handleToggleStealth();
+          handlersRef.current.handleToggleRecordingMode();
           break;
         case "toggle_click_through":
           handlersRef.current.handleToggleClickThrough();
@@ -619,8 +599,7 @@ export default function App() {
       onPrev: () => handlersRef.current.goPrev(),
       onSkip: () => handlersRef.current.skipCurrentSegment(),
       onTogglePlay: () => handlersRef.current.handleTogglePlay(),
-      onToggleStealth: () => handlersRef.current.handleToggleStealth(),
-      onTogglePin: () => handlersRef.current.handleTogglePin(),
+      onToggleRecordingMode: () => handlersRef.current.handleToggleRecordingMode(),
       onToggleClickThrough: () => handlersRef.current.handleToggleClickThrough(),
     });
     return () => {
@@ -946,44 +925,22 @@ export default function App() {
         <div className="toolbar-group right-controls">
           <div
             className="segmented mode-pill-group"
-            title="录屏模式：自动开启置顶+录屏隐身；普通模式：取消置顶，像普通软件一样切换"
+            title="普通模式：正常窗口（不置顶、可截屏）；录屏模式：自动置顶 + 防截屏/防录屏 (Cmd/Ctrl+Shift+R)"
           >
             <button
-              className={!isRecordingMode ? "active" : ""}
+              className={!settings.recordingMode ? "active" : ""}
               onClick={() => setRecordingMode(false)}
             >
               普通模式
             </button>
             <button
-              className={isRecordingMode ? "active recording-active" : ""}
+              className={settings.recordingMode ? "active recording-active" : ""}
               onClick={() => setRecordingMode(true)}
             >
               <Video size={12} style={{ marginRight: 4, verticalAlign: -1 }} />
               录屏模式
             </button>
           </div>
-
-          <button
-            className={`pin-btn ${settings.alwaysOnTop ? "active" : ""}`}
-            onClick={handleTogglePin}
-            title={
-              settings.alwaysOnTop
-                ? "当前已置顶，点击取消置顶 (Cmd/Ctrl+Shift+T)"
-                : "当前未置顶，点击置顶窗口 (Cmd/Ctrl+Shift+T)"
-            }
-          >
-            {settings.alwaysOnTop ? <Pin size={14} /> : <PinOff size={14} />}
-            <span>{settings.alwaysOnTop ? "已置顶" : "不置顶"}</span>
-          </button>
-
-          <button
-            className={`stealth-btn ${settings.stealthMode ? "active" : ""}`}
-            onClick={handleToggleStealth}
-            title="开启后，OBS / 系统录屏 / 会议投屏均无法捕捉本窗口 (Cmd/Ctrl+Shift+H)"
-          >
-            {settings.stealthMode ? <EyeOff size={14} /> : <Eye size={14} />}
-            <span>{settings.stealthMode ? "隐身" : "可见"}</span>
-          </button>
 
           <div className="more-wrapper" onClick={(e) => e.stopPropagation()}>
             <button
