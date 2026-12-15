@@ -8,7 +8,8 @@
     "dev": "vite",
     "build": "tsc && vite build",
     "preview": "vite preview",
-    "tauri": "tauri"
+    "tauri": "tauri",
+    "pack:mac": "tauri build --bundles app && mkdir -p release && rm -rf 'release/录屏提词器.app' 'release/录屏提词器.dmg' && cp -R 'src-tauri/target/release/bundle/macos/录屏提词器.app' release/ && hdiutil create -volname '录屏提词器' -srcfolder 'release/录屏提词器.app' -ov -format UDZO 'release/录屏提词器.dmg'"
   },
   "dependencies": {
     "@tauri-apps/api": "^2",
