@@ -42,3 +42,11 @@ pnpm tauri build
 ## 跨平台自动构建（GitHub Actions）
 
 仓库已提供自动构建配置模板 [`docs/github-actions-build.yml`](docs/github-actions-build.yml)，在 GitHub 仓库网页端新建 `.github/workflows/build.yml` 并粘贴内容，即可一键同时构建 **macOS** 与 **Windows** 便携版产物。
+
+## 开源协议（License）
+
+本项目采用 **AGPL-3.0 + 非商用限制条款（Strong Copyleft & Non-Commercial）**，详见 [LICENSE](LICENSE)：
+
+- **严禁商用**：未经版权方书面授权，禁止任何形式的售卖、付费打包、商业软件集成或商业 SaaS 部署；
+- **最强传染性（AGPL-3.0）**：个人/学习/非商用场景下的任何修改、二次分发或网络服务部署，均必须保留版权声明，并以**完全相同的协议**公开全部衍生源码。
+- 如需商业授权，请通过 GitHub 仓库联系作者。

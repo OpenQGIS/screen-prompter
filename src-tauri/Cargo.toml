@@ -2,7 +2,8 @@
 name = "screen-prompter"
 version = "0.1.0"
 description = "录屏提词器 - 跨平台大字聚焦、录屏隐身、鼠标穿透、手机扫码遥控提词工具"
-authors = ["you"]
+license-file = "../LICENSE"
+authors = ["OpenQGIS"]
 edition = "2021"
 
 [lib]
