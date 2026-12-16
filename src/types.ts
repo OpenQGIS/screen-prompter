@@ -13,6 +13,20 @@ export interface ScriptSegment {
   chapterTitle?: string;
 }
 
+export interface LibraryScriptItem {
+  project: string;
+  title: string;
+  relPath: string;
+  modifiedMs: number;
+  isPromptFolder: boolean;
+}
+
+export interface ScriptVersionOption {
+  id: string;
+  label: string;
+  content: string;
+}
+
 export interface RemoteInfo {
   url: string;
   ip: string;

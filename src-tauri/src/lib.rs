@@ -1,7 +1,9 @@
+mod library;
 mod remote;
 mod speech;
 mod tts;
 
+use library::LibraryScriptItem;
 use remote::{start_remote_server, RemoteInfo, RemoteServerState, RemoteSyncState};
 use std::sync::Arc;
 use tauri::{AppHandle, Manager, RunEvent, State, Window};
@@ -187,6 +189,26 @@ fn voice_delete_daily_sample(
     tts_mgr.delete_daily_sample(&sample_id)
 }
 
+#[tauri::command]
+fn read_clipboard_text() -> Result<String, String> {
+    library::read_clipboard_text()
+}
+
+#[tauri::command]
+fn pick_library_folder() -> Result<Option<String>, String> {
+    library::pick_library_folder()
+}
+
+#[tauri::command]
+fn scan_script_library(root_dir: String) -> Result<Vec<LibraryScriptItem>, String> {
+    library::scan_script_library(&root_dir)
+}
+
+#[tauri::command]
+fn read_library_script(root_dir: String, rel_path: String) -> Result<String, String> {
+    library::read_library_script(&root_dir, &rel_path)
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let app = tauri::Builder::default()
@@ -230,7 +252,11 @@ pub fn run() {
             voice_capture_daily_sample,
             voice_get_daily_sample_audio,
             voice_activate_daily_sample,
-            voice_delete_daily_sample
+            voice_delete_daily_sample,
+            read_clipboard_text,
+            pick_library_folder,
+            scan_script_library,
+            read_library_script
         ])
         .build(tauri::generate_context!())
         .expect("error while running tauri application");

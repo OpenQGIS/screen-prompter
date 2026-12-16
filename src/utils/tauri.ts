@@ -5,6 +5,7 @@ import {
   unregisterAll,
 } from "@tauri-apps/plugin-global-shortcut";
 import {
+  LibraryScriptItem,
   RemoteCommand,
   RemoteInfo,
   SpeechLocale,
@@ -324,4 +325,40 @@ export async function listenVoiceRecordStatus(
   return listen<VoiceRecordStatusEvent>("voice-record-status", (event) => {
     handler(event.payload);
   });
+}
+
+// --- Obsidian / Project Script Library & One-Click Clipboard ---
+
+export async function readClipboardText(): Promise<string> {
+  if (isTauriRuntime()) {
+    return invoke<string>("read_clipboard_text");
+  }
+  if (navigator.clipboard?.readText) {
+    return navigator.clipboard.readText();
+  }
+  throw new Error("当前环境不支持读取剪贴板");
+}
+
+export async function pickLibraryFolder(): Promise<string | null> {
+  if (!isTauriRuntime()) {
+    throw new Error("绑定本地项目脚本库需要在桌面客户端中运行");
+  }
+  return invoke<string | null>("pick_library_folder");
+}
+
+export async function scanScriptLibrary(
+  rootDir: string
+): Promise<LibraryScriptItem[]> {
+  if (!isTauriRuntime()) return [];
+  return invoke<LibraryScriptItem[]>("scan_script_library", { rootDir });
+}
+
+export async function readLibraryScript(
+  rootDir: string,
+  relPath: string
+): Promise<string> {
+  if (!isTauriRuntime()) {
+    throw new Error("读取本地脚本库需要在桌面客户端中运行");
+  }
+  return invoke<string>("read_library_script", { rootDir, relPath });
 }

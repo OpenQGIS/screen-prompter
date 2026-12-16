@@ -23,16 +23,21 @@ import {
   Volume2,
   Loader2,
   Bookmark,
+  ClipboardPaste,
+  BookOpen,
+  RefreshCw,
 } from "lucide-react";
 import {
   AppMode,
   DEFAULT_SCRIPT,
+  LibraryScriptItem,
   PrompterSettings,
   RemoteInfo,
+  ScriptVersionOption,
   TtsPluginStatus,
   ViewMode,
 } from "./types";
-import { parseScriptToSegments } from "./utils/parser";
+import { extractScriptVersions, parseScriptToSegments } from "./utils/parser";
 import {
   buildScriptTokens,
   getSegmentStartToken,
@@ -47,8 +52,12 @@ import {
   listenRemoteCommand,
   listenSpeechStatus,
   listenSpeechTranscript,
+  pickLibraryFolder,
+  readClipboardText,
+  readLibraryScript,
   registerGlobalShortcuts,
   resetSpeechCapture,
+  scanScriptLibrary,
   setAlwaysOnTop,
   setClickThrough,
   setStealthMode,
@@ -61,10 +70,14 @@ import { base64ToBlobUrl } from "./utils/webRecorder";
 import { RemoteModal } from "./components/RemoteModal";
 import { MoreControlsPopover } from "./components/MoreControlsPopover";
 import { VoiceCloneModal } from "./components/VoiceCloneModal";
+import { ScriptLibraryPopover } from "./components/ScriptLibraryPopover";
 
 const STORAGE_SCRIPT_KEY = "screen_prompter_script_v1";
 const STORAGE_TITLE_KEY = "screen_prompter_title_v1";
 const STORAGE_SETTINGS_KEY = "screen_prompter_settings_v1";
+const STORAGE_LIBRARY_DIR_KEY = "screen_prompter_library_dir_v1";
+const DEFAULT_OBSIDIAN_PROJECTS_DIR =
+  "/Volumes/Data/NutstoreFiles/Obsidian Vault/Projects";
 
 const DEFAULT_SETTINGS: PrompterSettings = {
   fontSize: 38,
@@ -141,6 +154,18 @@ export default function App() {
   const [liveTranscript, setLiveTranscript] = useState<string>("");
   const [speechTokenIndex, setSpeechTokenIndex] = useState<number>(0);
   const [showMore, setShowMore] = useState<boolean>(false);
+  const [showLibrary, setShowLibrary] = useState<boolean>(false);
+  const [libraryDir, setLibraryDir] = useState<string>(
+    () => localStorage.getItem(STORAGE_LIBRARY_DIR_KEY) || ""
+  );
+  const [libraryItems, setLibraryItems] = useState<LibraryScriptItem[]>([]);
+  const [libraryLoading, setLibraryLoading] = useState<boolean>(false);
+  const [libraryError, setLibraryError] = useState<string>("");
+  const [activeLibraryRelPath, setActiveLibraryRelPath] = useState<string | null>(
+    null
+  );
+  const [scriptVersions, setScriptVersions] = useState<ScriptVersionOption[]>([]);
+  const [activeVersionId, setActiveVersionId] = useState<string>("");
   const [showRemoteModal, setShowRemoteModal] = useState<boolean>(false);
   const [showVoiceModal, setShowVoiceModal] = useState<boolean>(false);
   const [ttsStatus, setTtsStatus] = useState<TtsPluginStatus | null>(null);
@@ -909,14 +934,163 @@ export default function App() {
     };
   }, []);
 
+  // Unified loader for imported / pasted / Obsidian library scripts
+  const loadIncomingScript = useCallback(
+    (rawContent: string, title: string, sourceRelPath: string | null = null) => {
+      const versions = extractScriptVersions(rawContent);
+      const first = versions[0];
+      const nextText = first ? first.content : rawContent;
+      setScriptVersions(versions);
+      setActiveVersionId(first ? first.id : "");
+      setScriptText(nextText);
+      setDocTitle(title);
+      setActiveLibraryRelPath(sourceRelPath);
+      setCurrentIndex(0);
+      setSpeechTokenIndex(0);
+      setSkippedIds(new Set());
+      setIsPlaying(false);
+      setAppMode("prompter");
+      if (versions.length > 1) {
+        showToast(`已载入「${title}」（共 ${versions.length} 个版本，可在顶部切换）`);
+      } else {
+        showToast(`已载入：${title}`);
+      }
+    },
+    [showToast]
+  );
+
+  const handleSelectScriptVersion = useCallback(
+    (verId: string) => {
+      const found = scriptVersions.find((v) => v.id === verId);
+      if (!found) return;
+      setActiveVersionId(found.id);
+      setScriptText(found.content);
+      setCurrentIndex(0);
+      setSpeechTokenIndex(0);
+      setSkippedIds(new Set());
+      setIsPlaying(false);
+      setAppMode("prompter");
+      showToast(`已切换版本：${found.label}`);
+    },
+    [scriptVersions, showToast]
+  );
+
+  const handlePasteFromClipboard = useCallback(async () => {
+    try {
+      const raw = await readClipboardText();
+      if (!raw.trim()) {
+        showToast("剪贴板为空，请先复制提词文案");
+        return;
+      }
+      loadIncomingScript(raw, "剪贴板文稿", null);
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : "读取剪贴板失败");
+    }
+  }, [loadIncomingScript, showToast]);
+
+  const refreshScriptLibrary = useCallback(
+    async (dirOverride?: string) => {
+      const targetDir = (dirOverride ?? libraryDir).trim();
+      if (!targetDir) {
+        setLibraryItems([]);
+        setLibraryError("");
+        return;
+      }
+      setLibraryLoading(true);
+      setLibraryError("");
+      try {
+        const items = await scanScriptLibrary(targetDir);
+        setLibraryItems(items);
+      } catch (err) {
+        setLibraryItems([]);
+        setLibraryError(err instanceof Error ? err.message : String(err));
+      } finally {
+        setLibraryLoading(false);
+      }
+    },
+    [libraryDir]
+  );
+
+  // Auto-detect default Obsidian Projects directory once on first launch
+  useEffect(() => {
+    if (libraryDir) {
+      refreshScriptLibrary(libraryDir);
+      return;
+    }
+    scanScriptLibrary(DEFAULT_OBSIDIAN_PROJECTS_DIR)
+      .then((items) => {
+        if (items.length > 0) {
+          setLibraryDir(DEFAULT_OBSIDIAN_PROJECTS_DIR);
+          localStorage.setItem(
+            STORAGE_LIBRARY_DIR_KEY,
+            DEFAULT_OBSIDIAN_PROJECTS_DIR
+          );
+          setLibraryItems(items);
+        }
+      })
+      .catch(() => {
+        // Ignore if user does not have default Obsidian path
+      });
+  }, []); // eslint-disable-line react-hooks/exhaustive-deps
+
+  const handlePickLibraryFolder = useCallback(async () => {
+    try {
+      const chosen = await pickLibraryFolder();
+      if (!chosen) return;
+      setLibraryDir(chosen);
+      localStorage.setItem(STORAGE_LIBRARY_DIR_KEY, chosen);
+      await refreshScriptLibrary(chosen);
+      showToast("已绑定项目脚本库目录");
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : "选择目录失败");
+    }
+  }, [refreshScriptLibrary, showToast]);
+
+  const handleSelectLibraryItem = useCallback(
+    async (item: LibraryScriptItem) => {
+      try {
+        const content = await readLibraryScript(libraryDir, item.relPath);
+        loadIncomingScript(content, item.title, item.relPath);
+        setShowLibrary(false);
+      } catch (err) {
+        showToast(err instanceof Error ? err.message : "读取脚本失败");
+      }
+    },
+    [libraryDir, loadIncomingScript, showToast]
+  );
+
+  const handleReloadActiveLibraryScript = useCallback(async () => {
+    if (!libraryDir || !activeLibraryRelPath) return;
+    try {
+      const content = await readLibraryScript(libraryDir, activeLibraryRelPath);
+      const versions = extractScriptVersions(content);
+      const matched =
+        versions.find((v) => v.id === activeVersionId) ?? versions[0];
+      setScriptVersions(versions);
+      if (matched) {
+        setActiveVersionId(matched.id);
+        setScriptText(matched.content);
+      }
+      showToast(`已从 Obsidian 刷新：${docTitle}`);
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : "刷新失败");
+    }
+  }, [libraryDir, activeLibraryRelPath, activeVersionId, docTitle, showToast]);
+
   // Local keyboard shortcuts inside prompter mode
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (appMode === "edit" || showRemoteModal || showVoiceModal) return;
       if (
         e.target instanceof HTMLInputElement ||
-        e.target instanceof HTMLTextAreaElement
+        e.target instanceof HTMLTextAreaElement ||
+        e.target instanceof HTMLSelectElement
       ) {
+        return;
+      }
+      if ((e.metaKey || e.ctrlKey) && e.shiftKey && e.key.toLowerCase() === "v") {
+        e.preventDefault();
+        handlePasteFromClipboard();
         return;
       }
       if (e.key === "ArrowDown" || e.key === "j" || e.key === "PageDown") {
@@ -933,6 +1107,7 @@ export default function App() {
         handleTogglePlay();
       } else if (e.key === "Escape") {
         setShowMore(false);
+        setShowLibrary(false);
         handleStop();
       }
     };
@@ -941,11 +1116,13 @@ export default function App() {
   }, [
     appMode,
     showRemoteModal,
+    showVoiceModal,
     goNext,
     goPrev,
     skipCurrentSegment,
     handleTogglePlay,
     handleStop,
+    handlePasteFromClipboard,
   ]);
 
   // File import (.txt / .md)
@@ -955,14 +1132,11 @@ export default function App() {
     const reader = new FileReader();
     reader.onload = () => {
       const content = typeof reader.result === "string" ? reader.result : "";
-      setScriptText(content);
-      setDocTitle(file.name.replace(/\.(txt|md|markdown)$/i, ""));
-      setCurrentIndex(0);
-      setSpeechTokenIndex(0);
-      setSkippedIds(new Set());
-      setIsPlaying(false);
-      setAppMode("prompter");
-      showToast(`已导入：${file.name}`);
+      loadIncomingScript(
+        content,
+        file.name.replace(/\.(txt|md|markdown)$/i, ""),
+        null
+      );
     };
     reader.readAsText(file, "utf-8");
     e.target.value = "";
@@ -976,14 +1150,11 @@ export default function App() {
     const reader = new FileReader();
     reader.onload = () => {
       const content = typeof reader.result === "string" ? reader.result : "";
-      setScriptText(content);
-      setDocTitle(file.name.replace(/\.(txt|md|markdown)$/i, ""));
-      setCurrentIndex(0);
-      setSpeechTokenIndex(0);
-      setSkippedIds(new Set());
-      setIsPlaying(false);
-      setAppMode("prompter");
-      showToast(`已导入：${file.name}`);
+      loadIncomingScript(
+        content,
+        file.name.replace(/\.(txt|md|markdown)$/i, ""),
+        null
+      );
     };
     reader.readAsText(file, "utf-8");
   };
@@ -992,6 +1163,9 @@ export default function App() {
     stopVoiceFollow();
     setDocTitle("新建文稿");
     setScriptText("");
+    setScriptVersions([]);
+    setActiveVersionId("");
+    setActiveLibraryRelPath(null);
     setCurrentIndex(0);
     setSpeechTokenIndex(0);
     setIsPlaying(false);
@@ -1025,7 +1199,10 @@ export default function App() {
     <div
       className={`app-shell theme-${settings.theme}`}
       style={bgStyle}
-      onClick={() => showMore && setShowMore(false)}
+      onClick={() => {
+        if (showMore) setShowMore(false);
+        if (showLibrary) setShowLibrary(false);
+      }}
       onDragOver={(e) => e.preventDefault()}
       onDrop={handleDrop}
     >
@@ -1041,9 +1218,66 @@ export default function App() {
       {/* Top Info Bar */}
       <header className="top-bar">
         <div className="top-left">
-          <span className="doc-name" title={docTitle}>
-            {docTitle}
-          </span>
+          <div className="library-anchor">
+            <button
+              className={`doc-library-trigger ${showLibrary ? "active" : ""}`}
+              onClick={(e) => {
+                e.stopPropagation();
+                setShowMore(false);
+                setShowLibrary((prev) => {
+                  const next = !prev;
+                  if (next && libraryDir) {
+                    refreshScriptLibrary(libraryDir);
+                  }
+                  return next;
+                });
+              }}
+              title="切换 Obsidian 项目脚本库文稿"
+            >
+              <BookOpen size={13} />
+              <span className="doc-name" title={docTitle}>
+                {docTitle}
+              </span>
+              <ChevronDown size={12} className="doc-chevron" />
+            </button>
+
+            <ScriptLibraryPopover
+              open={showLibrary}
+              libraryDir={libraryDir}
+              items={libraryItems}
+              loading={libraryLoading}
+              error={libraryError}
+              activeRelPath={activeLibraryRelPath}
+              onPickFolder={handlePickLibraryFolder}
+              onRefresh={() => refreshScriptLibrary()}
+              onSelect={handleSelectLibraryItem}
+            />
+          </div>
+
+          {activeLibraryRelPath && (
+            <button
+              className="top-icon-btn"
+              onClick={handleReloadActiveLibraryScript}
+              title="从 Obsidian 重新加载当前脚本最新保存内容"
+            >
+              <RefreshCw size={12} />
+            </button>
+          )}
+
+          {scriptVersions.length > 1 && (
+            <select
+              className="version-select"
+              value={activeVersionId}
+              onChange={(e) => handleSelectScriptVersion(e.target.value)}
+              title="切换同一文稿内的不同口播版本"
+            >
+              {scriptVersions.map((ver) => (
+                <option key={ver.id} value={ver.id}>
+                  {ver.label}
+                </option>
+              ))}
+            </select>
+          )}
           {isVoiceFollowing && (
             <span className="voice-live-pill">
               <span className="pulse-dot" />
@@ -1117,6 +1351,14 @@ export default function App() {
           >
             <FolderOpen size={14} />
             <span>打开</span>
+          </button>
+          <button
+            className="tool-btn"
+            onClick={handlePasteFromClipboard}
+            title="一键粘贴剪贴板文稿并上屏 (Cmd/Ctrl+Shift+V)"
+          >
+            <ClipboardPaste size={14} />
+            <span>粘贴</span>
           </button>
           <button
             className="tool-btn"
