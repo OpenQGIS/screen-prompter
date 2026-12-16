@@ -21,3 +21,8 @@ dist-ssr
 src-tauri/target
 release
 
+# Python plugin cache
+__pycache__/
+*.py[cod]
+tts-plugin/.venv
+

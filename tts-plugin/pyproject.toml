@@ -1,0 +1,11 @@
+[project]
+name = "screen-prompter-tts-plugin"
+version = "0.1.0"
+description = "Isolated local voice cloning runtime for Screen Prompter"
+requires-python = ">=3.11,<3.13"
+dependencies = [
+    "numpy>=1.26.0",
+    "soundfile>=0.12.1",
+    "mlx-audio>=0.6.0; sys_platform == 'darwin' and platform_machine == 'arm64'",
+    "f5-tts>=1.1.0; sys_platform != 'darwin' or platform_machine != 'arm64'",
+]

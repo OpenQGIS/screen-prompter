@@ -1,9 +1,11 @@
 mod remote;
 mod speech;
+mod tts;
 
 use remote::{start_remote_server, RemoteInfo, RemoteServerState, RemoteSyncState};
 use std::sync::Arc;
-use tauri::{AppHandle, Manager, State, Window};
+use tauri::{AppHandle, Manager, RunEvent, State, Window};
+use tts::{TtsManager, TtsPluginStatus, TtsSynthesizeResult, VoiceProfile};
 
 #[tauri::command]
 fn set_stealth_mode(window: Window, enabled: bool) -> Result<(), String> {
@@ -51,13 +53,113 @@ fn stop_speech_recognition() {
     speech::stop_speech();
 }
 
+#[tauri::command]
+async fn tts_get_status(tts_mgr: State<'_, Arc<TtsManager>>) -> Result<TtsPluginStatus, String> {
+    Ok(tts_mgr.get_status().await)
+}
+
+#[tauri::command]
+async fn tts_install_plugin(
+    app: AppHandle,
+    tts_mgr: State<'_, Arc<TtsManager>>,
+    use_mirror: Option<bool>,
+    model_id: Option<String>,
+) -> Result<(), String> {
+    let mgr = Arc::clone(&tts_mgr);
+    mgr.install_plugin(app, use_mirror.unwrap_or(true), model_id)
+        .await
+}
+
+#[tauri::command]
+fn tts_uninstall_plugin(
+    tts_mgr: State<'_, Arc<TtsManager>>,
+    remove_voice_profile: Option<bool>,
+) -> Result<(), String> {
+    tts_mgr.uninstall_plugin(remove_voice_profile.unwrap_or(false))
+}
+
+#[tauri::command]
+async fn tts_start_service(tts_mgr: State<'_, Arc<TtsManager>>) -> Result<u16, String> {
+    tts_mgr.ensure_service_running().await
+}
+
+#[tauri::command]
+fn tts_stop_service(tts_mgr: State<'_, Arc<TtsManager>>) {
+    tts_mgr.stop_service();
+}
+
+#[tauri::command]
+async fn tts_synthesize(
+    tts_mgr: State<'_, Arc<TtsManager>>,
+    text: String,
+    speed: Option<f32>,
+) -> Result<TtsSynthesizeResult, String> {
+    tts_mgr.synthesize(text, speed.unwrap_or(1.0)).await
+}
+
+#[tauri::command]
+fn voice_start_native_recording(
+    app: AppHandle,
+    tts_mgr: State<'_, Arc<TtsManager>>,
+) -> Result<(), String> {
+    let path = tts_mgr.pending_wav_path();
+    tts::start_native_recording(app, &path)
+}
+
+#[tauri::command]
+fn voice_stop_native_recording() {
+    tts::stop_native_recording();
+}
+
+#[tauri::command]
+fn voice_cancel_native_recording() {
+    tts::cancel_native_recording();
+}
+
+#[tauri::command]
+fn voice_commit_native_recording(
+    tts_mgr: State<'_, Arc<TtsManager>>,
+    preset_id: String,
+    ref_text: String,
+    duration_sec: f64,
+) -> Result<VoiceProfile, String> {
+    tts_mgr.commit_native_recording(preset_id, ref_text, duration_sec)
+}
+
+#[tauri::command]
+fn voice_save_wav_base64(
+    tts_mgr: State<'_, Arc<TtsManager>>,
+    wav_base64: String,
+    preset_id: String,
+    ref_text: String,
+    duration_sec: f64,
+) -> Result<VoiceProfile, String> {
+    tts_mgr.save_wav_base64(wav_base64, preset_id, ref_text, duration_sec)
+}
+
+#[tauri::command]
+fn voice_get_sample_audio(
+    tts_mgr: State<'_, Arc<TtsManager>>,
+    pending: Option<bool>,
+) -> Result<String, String> {
+    tts_mgr.read_sample_audio_base64(pending.unwrap_or(false))
+}
+
+#[tauri::command]
+fn voice_delete_profile(tts_mgr: State<'_, Arc<TtsManager>>) -> Result<(), String> {
+    tts_mgr.delete_profile()
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    tauri::Builder::default()
+    let app = tauri::Builder::default()
         .plugin(tauri_plugin_global_shortcut::Builder::new().build())
         .setup(|app| {
             let remote_state = start_remote_server(app.handle().clone());
             app.manage(remote_state);
+
+            let tts_manager = Arc::new(TtsManager::new(app.handle()));
+            app.manage(tts_manager);
 
             if let Some(window) = app.get_webview_window("main") {
                 let _ = window.set_content_protected(false);
@@ -73,8 +175,29 @@ pub fn run() {
             sync_remote_state,
             is_speech_supported,
             start_speech_recognition,
-            stop_speech_recognition
+            stop_speech_recognition,
+            tts_get_status,
+            tts_install_plugin,
+            tts_uninstall_plugin,
+            tts_start_service,
+            tts_stop_service,
+            tts_synthesize,
+            voice_start_native_recording,
+            voice_stop_native_recording,
+            voice_cancel_native_recording,
+            voice_commit_native_recording,
+            voice_save_wav_base64,
+            voice_get_sample_audio,
+            voice_delete_profile
         ])
-        .run(tauri::generate_context!())
+        .build(tauri::generate_context!())
         .expect("error while running tauri application");
+
+    app.run(|app_handle, event| {
+        if let RunEvent::Exit = event {
+            if let Some(tts_mgr) = app_handle.try_state::<Arc<TtsManager>>() {
+                tts_mgr.stop_service();
+            }
+        }
+    });
 }

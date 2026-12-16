@@ -10,6 +10,11 @@ import {
   SpeechLocale,
   SpeechStatusEvent,
   SpeechTranscriptEvent,
+  TtsInstallProgressEvent,
+  TtsPluginStatus,
+  TtsSynthesizeResult,
+  VoiceProfile,
+  VoiceRecordStatusEvent,
 } from "../types";
 
 export function isTauriRuntime(): boolean {
@@ -163,4 +168,122 @@ export async function clearGlobalShortcuts(): Promise<void> {
   } catch {
     // Ignore
   }
+}
+
+// --- Local Voice Cloning Plugin & Native Recorder ---
+
+export async function getTtsStatus(): Promise<TtsPluginStatus | null> {
+  if (!isTauriRuntime()) return null;
+  return invoke<TtsPluginStatus>("tts_get_status");
+}
+
+export async function installTtsPlugin(
+  useMirror: boolean,
+  modelId?: string
+): Promise<void> {
+  if (!isTauriRuntime()) {
+    throw new Error("本地语音克隆插件需要在桌面客户端中运行");
+  }
+  await invoke("tts_install_plugin", { useMirror, modelId: modelId ?? null });
+}
+
+export async function uninstallTtsPlugin(
+  removeVoiceProfile = false
+): Promise<void> {
+  if (!isTauriRuntime()) return;
+  await invoke("tts_uninstall_plugin", { removeVoiceProfile });
+}
+
+export async function stopTtsService(): Promise<void> {
+  if (!isTauriRuntime()) return;
+  await invoke("tts_stop_service");
+}
+
+export async function synthesizeVoice(
+  text: string,
+  speed = 1.0
+): Promise<TtsSynthesizeResult> {
+  if (!isTauriRuntime()) {
+    throw new Error("语音合成需要在桌面客户端中运行");
+  }
+  return invoke<TtsSynthesizeResult>("tts_synthesize", { text, speed });
+}
+
+export async function startNativeVoiceRecording(): Promise<void> {
+  if (!isTauriRuntime()) {
+    throw new Error("原生录音需要在桌面客户端中运行");
+  }
+  await invoke("voice_start_native_recording");
+}
+
+export async function stopNativeVoiceRecording(): Promise<void> {
+  if (!isTauriRuntime()) return;
+  await invoke("voice_stop_native_recording");
+}
+
+export async function cancelNativeVoiceRecording(): Promise<void> {
+  if (!isTauriRuntime()) return;
+  await invoke("voice_cancel_native_recording");
+}
+
+export async function commitNativeVoiceRecording(
+  presetId: string,
+  refText: string,
+  durationSec: number
+): Promise<VoiceProfile> {
+  return invoke<VoiceProfile>("voice_commit_native_recording", {
+    presetId,
+    refText,
+    durationSec,
+  });
+}
+
+export async function saveVoiceWavBase64(
+  wavBase64: string,
+  presetId: string,
+  refText: string,
+  durationSec: number
+): Promise<VoiceProfile> {
+  return invoke<VoiceProfile>("voice_save_wav_base64", {
+    wavBase64,
+    presetId,
+    refText,
+    durationSec,
+  });
+}
+
+export async function getVoiceSampleAudio(pending = false): Promise<string> {
+  return invoke<string>("voice_get_sample_audio", { pending });
+}
+
+export async function deleteVoiceProfile(): Promise<void> {
+  if (!isTauriRuntime()) return;
+  await invoke("voice_delete_profile");
+}
+
+export async function listenTtsInstallProgress(
+  handler: (ev: TtsInstallProgressEvent) => void
+): Promise<UnlistenFn> {
+  if (!isTauriRuntime()) return () => {};
+  return listen<TtsInstallProgressEvent>("tts-install-progress", (event) => {
+    handler(event.payload);
+  });
+}
+
+export async function listenVoiceRecordLevel(
+  handler: (level: number) => void
+): Promise<UnlistenFn> {
+  if (!isTauriRuntime()) return () => {};
+  return listen<number>("voice-record-level", (event) => {
+    handler(event.payload);
+  });
+}
+
+export async function listenVoiceRecordStatus(
+  handler: (ev: VoiceRecordStatusEvent) => void
+): Promise<UnlistenFn> {
+  if (!isTauriRuntime()) return () => {};
+  return listen<VoiceRecordStatusEvent>("voice-record-status", (event) => {
+    handler(event.payload);
+  });
 }

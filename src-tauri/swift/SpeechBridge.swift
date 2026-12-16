@@ -213,3 +213,297 @@ public func speech_stop() {
 public func speech_is_available() -> Bool {
     return true
 }
+
+// MARK: - Native Voice Enrollment Recorder (24kHz 16-bit Mono PCM WAV)
+
+public typealias VoiceLevelCallback = @convention(c) (Float) -> Void
+public typealias VoiceStatusCallback = @convention(c) (UnsafePointer<CChar>, UnsafePointer<CChar>) -> Void
+
+private final class VoiceRecorderEngine {
+    static let shared = VoiceRecorderEngine()
+
+    private let queue = DispatchQueue(label: "com.screenprompter.voicerecorder")
+    private let audioEngine = AVAudioEngine()
+    private var isRecording = false
+    private var outputPath: String = ""
+    private var capturedSamples: [Float] = []
+    private var targetFormat: AVAudioFormat?
+    private var converter: AVAudioConverter?
+    private var lastLevelEmit: TimeInterval = 0
+
+    private var onLevel: VoiceLevelCallback?
+    private var onStatus: VoiceStatusCallback?
+
+    private let targetSampleRate: Double = 24000.0
+
+    private func emitStatus(_ state: String, _ message: String = "") {
+        guard let cb = onStatus else { return }
+        state.withCString { sPtr in
+            message.withCString { mPtr in
+                cb(sPtr, mPtr)
+            }
+        }
+    }
+
+    func start(outputPath: String, onLevel: VoiceLevelCallback?, onStatus: VoiceStatusCallback?) {
+        queue.async { [weak self] in
+            guard let self = self else { return }
+            self.teardown()
+            self.outputPath = outputPath
+            self.onLevel = onLevel
+            self.onStatus = onStatus
+            self.capturedSamples = []
+            self.isRecording = true
+
+            self.emitStatus("requesting", "正在请求麦克风权限...")
+
+            AVCaptureDevice.requestAccess(for: .audio) { [weak self] granted in
+                guard let self = self else { return }
+                self.queue.async {
+                    guard self.isRecording else { return }
+                    guard granted else {
+                        self.isRecording = false
+                        self.emitStatus("error", "未授予麦克风权限，请在「系统设置 → 隐私与安全性 → 麦克风」中允许本应用")
+                        return
+                    }
+                    self.beginCapture()
+                }
+            }
+        }
+    }
+
+    private func beginCapture() {
+        let inputNode = audioEngine.inputNode
+        let inputFormat = inputNode.outputFormat(forBus: 0)
+        guard inputFormat.sampleRate > 0 && inputFormat.channelCount > 0 else {
+            isRecording = false
+            emitStatus("error", "未检测到可用的麦克风输入设备")
+            return
+        }
+
+        guard let outFmt = AVAudioFormat(
+            commonFormat: .pcmFormatFloat32,
+            sampleRate: targetSampleRate,
+            channels: 1,
+            interleaved: false
+        ), let conv = AVAudioConverter(from: inputFormat, to: outFmt) else {
+            isRecording = false
+            emitStatus("error", "无法初始化音频采样率转换器")
+            return
+        }
+
+        self.targetFormat = outFmt
+        self.converter = conv
+        self.capturedSamples.reserveCapacity(Int(targetSampleRate * 20))
+
+        inputNode.removeTap(onBus: 0)
+        inputNode.installTap(onBus: 0, bufferSize: 1024, format: inputFormat) { [weak self] buffer, _ in
+            guard let self = self else { return }
+            self.processBuffer(buffer, inputFormat: inputFormat)
+        }
+
+        audioEngine.prepare()
+        do {
+            try audioEngine.start()
+        } catch {
+            isRecording = false
+            teardown()
+            emitStatus("error", "无法启动麦克风录音：\(error.localizedDescription)")
+            return
+        }
+
+        emitStatus("recording", "正在录制，请自然朗读上方校准文案...")
+    }
+
+    private func processBuffer(_ buffer: AVAudioPCMBuffer, inputFormat: AVAudioFormat) {
+        queue.async { [weak self] in
+            guard let self = self, self.isRecording,
+                  let outFmt = self.targetFormat,
+                  let conv = self.converter else { return }
+
+            let ratio = outFmt.sampleRate / inputFormat.sampleRate
+            let outFrames = AVAudioFrameCount(Double(buffer.frameLength) * ratio) + 64
+            guard let outBuf = AVAudioPCMBuffer(pcmFormat: outFmt, frameCapacity: outFrames) else { return }
+
+            var provided = false
+            var convError: NSError?
+            conv.convert(to: outBuf, error: &convError) { _, outStatus in
+                if provided {
+                    outStatus.pointee = .noDataNow
+                    return nil
+                }
+                provided = true
+                outStatus.pointee = .haveData
+                return buffer
+            }
+
+            guard convError == nil, outBuf.frameLength > 0,
+                  let channelData = outBuf.floatChannelData?[0] else { return }
+
+            let count = Int(outBuf.frameLength)
+            var sumSq: Float = 0
+            for i in 0..<count {
+                let s = channelData[i]
+                self.capturedSamples.append(s)
+                sumSq += s * s
+            }
+
+            let now = Date().timeIntervalSince1970
+            if now - self.lastLevelEmit >= 0.05 {
+                self.lastLevelEmit = now
+                let rms = sqrt(sumSq / Float(max(count, 1)))
+                // Map RMS gently to 0..1 visual meter
+                let level = min(1.0, max(0.0, rms * 5.5))
+                self.onLevel?(level)
+            }
+
+            // Cap maximum single enrollment clip at 25 seconds
+            if self.capturedSamples.count >= Int(self.targetSampleRate * 25.0) {
+                self.finishAndWrite()
+            }
+        }
+    }
+
+    func stop() {
+        queue.async { [weak self] in
+            guard let self = self else { return }
+            guard self.isRecording else {
+                self.emitStatus("stopped", "")
+                return
+            }
+            self.finishAndWrite()
+        }
+    }
+
+    func cancel() {
+        queue.async { [weak self] in
+            guard let self = self else { return }
+            self.isRecording = false
+            self.teardown()
+            self.capturedSamples = []
+            self.emitStatus("cancelled", "")
+        }
+    }
+
+    private func finishAndWrite() {
+        isRecording = false
+        teardown()
+
+        let trimmed = trimSilence(samples: capturedSamples, sampleRate: Int(targetSampleRate))
+        capturedSamples = []
+
+        let durationSec = Double(trimmed.count) / targetSampleRate
+        guard durationSec >= 1.5 else {
+            emitStatus("error", "有效人声时长过短（不足 1.5 秒），请靠近麦克风清晰朗读后重试")
+            return
+        }
+
+        do {
+            try writeWav16BitMono(samples: trimmed, sampleRate: UInt32(targetSampleRate), to: outputPath)
+            emitStatus("saved", String(format: "%.2f", durationSec))
+        } catch {
+            emitStatus("error", "保存录音文件失败：\(error.localizedDescription)")
+        }
+    }
+
+    private func trimSilence(samples: [Float], sampleRate: Int) -> [Float] {
+        guard !samples.isEmpty else { return [] }
+        let threshold: Float = 0.012
+        let pad = Int(Double(sampleRate) * 0.14)
+
+        var firstIdx = 0
+        while firstIdx < samples.count && abs(samples[firstIdx]) < threshold {
+            firstIdx += 1
+        }
+        var lastIdx = samples.count - 1
+        while lastIdx > firstIdx && abs(samples[lastIdx]) < threshold {
+            lastIdx -= 1
+        }
+        if firstIdx >= lastIdx {
+            return samples
+        }
+        let start = max(0, firstIdx - pad)
+        let end = min(samples.count - 1, lastIdx + pad)
+        return Array(samples[start...end])
+    }
+
+    private func writeWav16BitMono(samples: [Float], sampleRate: UInt32, to path: String) throws {
+        let url = URL(fileURLWithPath: path)
+        try FileManager.default.createDirectory(
+            at: url.deletingLastPathComponent(),
+            withIntermediateDirectories: true
+        )
+
+        // Gentle peak normalization if needed
+        var peak: Float = 0
+        for s in samples {
+            let a = abs(s)
+            if a > peak { peak = a }
+        }
+        let gain: Float = peak > 0.95 ? (0.92 / peak) : 1.0
+
+        let numChannels: UInt16 = 1
+        let bitsPerSample: UInt16 = 16
+        let byteRate: UInt32 = sampleRate * UInt32(numChannels) * UInt32(bitsPerSample / 8)
+        let blockAlign: UInt16 = numChannels * (bitsPerSample / 8)
+        let dataSize: UInt32 = UInt32(samples.count * 2)
+        let riffSize: UInt32 = 36 + dataSize
+
+        var data = Data(capacity: Int(44 + dataSize))
+        func appendLE<T: FixedWidthInteger>(_ v: T) {
+            var le = v.littleEndian
+            withUnsafeBytes(of: &le) { data.append(contentsOf: $0) }
+        }
+
+        data.append(contentsOf: "RIFF".utf8)
+        appendLE(riffSize)
+        data.append(contentsOf: "WAVE".utf8)
+        data.append(contentsOf: "fmt ".utf8)
+        appendLE(UInt32(16))
+        appendLE(UInt16(1)) // PCM
+        appendLE(numChannels)
+        appendLE(sampleRate)
+        appendLE(byteRate)
+        appendLE(blockAlign)
+        appendLE(bitsPerSample)
+        data.append(contentsOf: "data".utf8)
+        appendLE(dataSize)
+
+        for s in samples {
+            let clamped = max(-1.0, min(1.0, s * gain))
+            let intVal = Int16(clamped * 32767.0)
+            appendLE(intVal)
+        }
+
+        try data.write(to: url, options: .atomic)
+    }
+
+    private func teardown() {
+        if audioEngine.isRunning {
+            audioEngine.stop()
+        }
+        audioEngine.inputNode.removeTap(onBus: 0)
+        converter = nil
+        targetFormat = nil
+    }
+}
+
+@_cdecl("voice_record_start")
+public func voice_record_start(
+    outputPathPtr: UnsafePointer<CChar>?,
+    onLevel: VoiceLevelCallback?,
+    onStatus: VoiceStatusCallback?
+) {
+    let path = outputPathPtr.map { String(cString: $0) } ?? ""
+    VoiceRecorderEngine.shared.start(outputPath: path, onLevel: onLevel, onStatus: onStatus)
+}
+
+@_cdecl("voice_record_stop")
+public func voice_record_stop() {
+    VoiceRecorderEngine.shared.stop()
+}
+
+@_cdecl("voice_record_cancel")
+public func voice_record_cancel() {
+    VoiceRecorderEngine.shared.cancel()
+}

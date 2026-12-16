@@ -39,6 +39,71 @@ export interface SpeechStatusEvent {
   message: string;
 }
 
+export interface VoiceProfile {
+  presetId: string;
+  refText: string;
+  durationSec: number;
+  createdAt: string;
+  audioPath: string;
+}
+
+export interface TtsPluginStatus {
+  installed: boolean;
+  installing: boolean;
+  running: boolean;
+  modelReady: boolean;
+  modelLoading: boolean;
+  modelId: string;
+  backend: string;
+  useMirror: boolean;
+  diskUsageMb: number;
+  profile: VoiceProfile | null;
+  nativeRecorderSupported: boolean;
+  pluginDir: string;
+}
+
+export interface TtsInstallProgressEvent {
+  stage: string;
+  percent: number;
+  message: string;
+  done: boolean;
+  error: string | null;
+}
+
+export interface TtsSynthesizeResult {
+  audioBase64: string;
+  inferenceSeconds: number;
+}
+
+export interface VoiceRecordStatusEvent {
+  state: "requesting" | "recording" | "saved" | "stopped" | "cancelled" | "error" | string;
+  message: string;
+}
+
+export interface VoicePresetPrompt {
+  id: string;
+  label: string;
+  text: string;
+}
+
+export const VOICE_ENROLLMENT_PRESETS: VoicePresetPrompt[] = [
+  {
+    id: "broadcast_cn_1",
+    label: "口播标准（推荐 · 约10秒）",
+    text: "大家好，欢迎来到今天的视频分享。请保持自然放松的语速，清晰地读完这段校准文字，系统将会准确记住你的声音特质。",
+  },
+  {
+    id: "conversational_cn_2",
+    label: "自然对话（亲和 · 约10秒）",
+    text: "今天天气非常不错，我想和你聊聊最近正在做的一个小项目。其实只要把复杂的步骤拆解清楚，很多事情做起来都会顺手很多。",
+  },
+  {
+    id: "tech_cn_3",
+    label: "教程讲解（稳重 · 约11秒）",
+    text: "接下来我们一步步演示具体操作流程。首先打开软件主界面，确认各项参数设置无误后，点击开始按钮就可以看到实时运行效果了。",
+  },
+];
+
 export interface PrompterSettings {
   fontSize: number;
   lineHeight: number;

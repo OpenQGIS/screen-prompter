@@ -19,12 +19,16 @@ import {
   Ban,
   Undo2,
   Video,
+  AudioWaveform,
+  Volume2,
+  Loader2,
 } from "lucide-react";
 import {
   AppMode,
   DEFAULT_SCRIPT,
   PrompterSettings,
   RemoteInfo,
+  TtsPluginStatus,
   ViewMode,
 } from "./types";
 import { parseScriptToSegments } from "./utils/parser";
@@ -36,6 +40,7 @@ import {
 import {
   clearGlobalShortcuts,
   getRemoteInfo,
+  getTtsStatus,
   listenRemoteClientsChanged,
   listenRemoteCommand,
   listenSpeechStatus,
@@ -47,9 +52,12 @@ import {
   startSpeechRecognition,
   stopSpeechRecognition,
   syncRemoteState,
+  synthesizeVoice,
 } from "./utils/tauri";
+import { base64ToBlobUrl } from "./utils/webRecorder";
 import { RemoteModal } from "./components/RemoteModal";
 import { MoreControlsPopover } from "./components/MoreControlsPopover";
+import { VoiceCloneModal } from "./components/VoiceCloneModal";
 
 const STORAGE_SCRIPT_KEY = "screen_prompter_script_v1";
 const STORAGE_TITLE_KEY = "screen_prompter_title_v1";
@@ -102,12 +110,17 @@ export default function App() {
   const [speechTokenIndex, setSpeechTokenIndex] = useState<number>(0);
   const [showMore, setShowMore] = useState<boolean>(false);
   const [showRemoteModal, setShowRemoteModal] = useState<boolean>(false);
+  const [showVoiceModal, setShowVoiceModal] = useState<boolean>(false);
+  const [ttsStatus, setTtsStatus] = useState<TtsPluginStatus | null>(null);
+  const [speakingSegId, setSpeakingSegId] = useState<number | null>(null);
   const [remoteInfo, setRemoteInfo] = useState<RemoteInfo | null>(null);
   const [connectedClients, setConnectedClients] = useState<number>(0);
   const [skippedIds, setSkippedIds] = useState<Set<number>>(() => new Set());
   const [toast, setToast] = useState<string>("");
 
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const segmentAudioRef = useRef<HTMLAudioElement | null>(null);
+  const segmentAudioUrlRef = useRef<string | null>(null);
   const segmentRefs = useRef<Array<HTMLDivElement | null>>([]);
   const speechAnchorRef = useRef<HTMLSpanElement | null>(null);
   const speechTokenRef = useRef<number>(0);
@@ -495,6 +508,58 @@ export default function App() {
     });
   }, [showRemoteModal]);
 
+  // Fetch local voice clone plugin status on mount
+  useEffect(() => {
+    getTtsStatus()
+      .then((s) => {
+        if (s) setTtsStatus(s);
+      })
+      .catch(() => {});
+  }, []);
+
+  const stopSegmentSpeech = useCallback(() => {
+    if (segmentAudioRef.current) {
+      segmentAudioRef.current.pause();
+      segmentAudioRef.current.currentTime = 0;
+    }
+    setSpeakingSegId(null);
+  }, []);
+
+  const handleSpeakSegment = useCallback(
+    async (segId: number, text: string) => {
+      if (speakingSegId === segId) {
+        stopSegmentSpeech();
+        return;
+      }
+      if (!ttsStatus?.installed || !ttsStatus?.profile) {
+        setShowVoiceModal(true);
+        showToast("请先安装本地语音组件并现场录制你的音色");
+        return;
+      }
+      stopSegmentSpeech();
+      setSpeakingSegId(segId);
+      try {
+        const res = await synthesizeVoice(text, 1.0);
+        const url = base64ToBlobUrl(res.audioBase64);
+        if (segmentAudioUrlRef.current) {
+          URL.revokeObjectURL(segmentAudioUrlRef.current);
+        }
+        segmentAudioUrlRef.current = url;
+        if (segmentAudioRef.current) {
+          segmentAudioRef.current.src = url;
+          segmentAudioRef.current.onended = () => setSpeakingSegId(null);
+          await segmentAudioRef.current.play();
+        }
+      } catch (err) {
+        setSpeakingSegId(null);
+        showToast(
+          err instanceof Error ? err.message : "声音合成失败，请检查语音组件"
+        );
+      }
+    },
+    [speakingSegId, stopSegmentSpeech, ttsStatus, showToast]
+  );
+
   // Sync state to LAN phone remote whenever it changes
   useEffect(() => {
     const currentText = segments[currentIndex]?.text || "";
@@ -610,7 +675,7 @@ export default function App() {
   // Local keyboard shortcuts inside prompter mode
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
-      if (appMode === "edit" || showRemoteModal) return;
+      if (appMode === "edit" || showRemoteModal || showVoiceModal) return;
       if (
         e.target instanceof HTMLInputElement ||
         e.target instanceof HTMLTextAreaElement
@@ -778,6 +843,15 @@ export default function App() {
                 : "Remote 未连接"}
             </span>
           </div>
+
+          <button
+            className={`pair-btn ${ttsStatus?.profile ? "voice-ready-btn" : ""}`}
+            onClick={() => setShowVoiceModal(true)}
+            title="现场朗读预设文字复刻你的声音，并用自己的声音朗读/导出配音"
+          >
+            <AudioWaveform size={13} />
+            <span>{ttsStatus?.profile ? "我的声音 ✓" : "我的声音"}</span>
+          </button>
 
           <button
             className="pair-btn"
@@ -1072,30 +1146,59 @@ export default function App() {
                           if (!isSkipped) jumpToSegment(idx);
                         }}
                       >
-                        <button
-                          className={`seg-skip-chip ${isSkipped ? "restorable" : ""}`}
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            toggleSkipSegment(idx);
-                          }}
-                          title={
-                            isSkipped
-                              ? "恢复朗读此段"
-                              : "标记跳过此段（跟读和翻页会自动略过）"
-                          }
-                        >
-                          {isSkipped ? (
-                            <>
-                              <Undo2 size={12} />
-                              <span>恢复</span>
-                            </>
-                          ) : (
-                            <>
-                              <Ban size={12} />
-                              <span>不读</span>
-                            </>
+                        <div className="seg-hover-actions">
+                          {!isSkipped && (
+                            <button
+                              className={`seg-skip-chip seg-speak-chip ${speakingSegId === seg.id ? "speaking" : ""}`}
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                void handleSpeakSegment(seg.id, seg.text);
+                              }}
+                              title={
+                                speakingSegId === seg.id
+                                  ? "停止朗读"
+                                  : "用我的声音朗读此段"
+                              }
+                            >
+                              {speakingSegId === seg.id ? (
+                                <>
+                                  <Loader2 size={12} className="spin" />
+                                  <span>朗读中</span>
+                                </>
+                              ) : (
+                                <>
+                                  <Volume2 size={12} />
+                                  <span>朗读</span>
+                                </>
+                              )}
+                            </button>
                           )}
-                        </button>
+
+                          <button
+                            className={`seg-skip-chip ${isSkipped ? "restorable" : ""}`}
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              toggleSkipSegment(idx);
+                            }}
+                            title={
+                              isSkipped
+                                ? "恢复朗读此段"
+                                : "标记跳过此段（跟读和翻页会自动略过）"
+                            }
+                          >
+                            {isSkipped ? (
+                              <>
+                                <Undo2 size={12} />
+                                <span>恢复</span>
+                              </>
+                            ) : (
+                              <>
+                                <Ban size={12} />
+                                <span>不读</span>
+                              </>
+                            )}
+                          </button>
+                        </div>
 
                         {isCurrent && currentCharOffset > 0 ? (
                           <>
@@ -1126,11 +1229,25 @@ export default function App() {
 
       {toast && <div className="toast-pill">{toast}</div>}
 
+      <audio ref={segmentAudioRef} style={{ display: "none" }} />
+
       <RemoteModal
         open={showRemoteModal}
         onClose={() => setShowRemoteModal(false)}
         remoteInfo={remoteInfo}
         connectedClients={connectedClients}
+      />
+
+      <VoiceCloneModal
+        open={showVoiceModal}
+        onClose={() => setShowVoiceModal(false)}
+        docTitle={docTitle}
+        fullScriptText={segments
+          .filter((s) => !skippedIds.has(s.id))
+          .map((s) => s.text)
+          .join("\n")}
+        onStatusChange={setTtsStatus}
+        onToast={showToast}
       />
     </div>
   );
