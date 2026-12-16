@@ -28,10 +28,11 @@ export function buildScriptTokens(
 ): ScriptCharToken[] {
   const tokens: ScriptCharToken[] = [];
   for (let segIdx = 0; segIdx < segments.length; segIdx++) {
-    if (skippedIds?.has(segments[segIdx].id)) {
+    const seg = segments[segIdx];
+    if (seg.isChapter || skippedIds?.has(seg.id)) {
       continue;
     }
-    const text = segments[segIdx].text;
+    const text = seg.text;
     let i = 0;
     while (i < text.length) {
       const cp = text.codePointAt(i)!;

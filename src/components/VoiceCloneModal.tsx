@@ -8,6 +8,7 @@ import {
   Mic,
   Play,
   RefreshCw,
+  Sparkles,
   Square,
   Trash2,
   Volume2,
@@ -17,11 +18,15 @@ import {
   TtsInstallProgressEvent,
   TtsPluginStatus,
   VOICE_ENROLLMENT_PRESETS,
+  VoiceSample,
 } from "../types";
 import {
+  activateDailyVoiceSample,
   cancelNativeVoiceRecording,
   commitNativeVoiceRecording,
+  deleteDailyVoiceSample,
   deleteVoiceProfile,
+  getDailyVoiceSampleAudio,
   getTtsStatus,
   getVoiceSampleAudio,
   installTtsPlugin,
@@ -42,6 +47,8 @@ interface VoiceCloneModalProps {
   onClose: () => void;
   docTitle: string;
   fullScriptText: string;
+  autoCollectVoice: boolean;
+  onToggleAutoCollectVoice: (enabled: boolean) => void;
   onStatusChange?: (status: TtsPluginStatus | null) => void;
   onToast?: (msg: string) => void;
 }
@@ -62,6 +69,8 @@ export const VoiceCloneModal: React.FC<VoiceCloneModalProps> = ({
   onClose,
   docTitle,
   fullScriptText,
+  autoCollectVoice,
+  onToggleAutoCollectVoice,
   onStatusChange,
   onToast,
 }) => {
@@ -99,6 +108,10 @@ export const VoiceCloneModal: React.FC<VoiceCloneModalProps> = ({
   const [lastInferenceSec, setLastInferenceSec] = useState<number | null>(null);
   const [isExportingFull, setIsExportingFull] = useState(false);
   const [actionError, setActionError] = useState("");
+  const [playingSampleId, setPlayingSampleId] = useState<string | null>(null);
+  const [activatingSampleId, setActivatingSampleId] = useState<string | null>(
+    null
+  );
 
   const webRecorderRef = useRef<WebWavRecorder | null>(null);
   const recordTimerRef = useRef<number | null>(null);
@@ -420,11 +433,64 @@ export const VoiceCloneModal: React.FC<VoiceCloneModalProps> = ({
     }
   };
 
+  const handlePlayDailySample = async (sample: VoiceSample) => {
+    if (playingSampleId === sample.id) {
+      audioPlayerRef.current?.pause();
+      setPlayingSampleId(null);
+      return;
+    }
+    try {
+      setPlayingSampleId(sample.id);
+      const b64 = await getDailyVoiceSampleAudio(sample.id);
+      const url = base64ToBlobUrl(b64);
+      setPreviewAudioUrl((prev) => {
+        if (prev) URL.revokeObjectURL(prev);
+        return url;
+      });
+      if (audioPlayerRef.current) {
+        audioPlayerRef.current.src = url;
+        audioPlayerRef.current.onended = () => setPlayingSampleId(null);
+        await audioPlayerRef.current.play();
+      }
+    } catch (err) {
+      setPlayingSampleId(null);
+      setActionError(err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  const handleActivateDailySample = async (sample: VoiceSample) => {
+    setActivatingSampleId(sample.id);
+    setActionError("");
+    try {
+      await activateDailyVoiceSample(sample.id);
+      await refreshStatus();
+      onToast?.(`已将日常样本（${sample.qualityScore} 分）设为我的声音`);
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setActivatingSampleId(null);
+    }
+  };
+
+  const handleDeleteDailySample = async (sampleId: string) => {
+    try {
+      await deleteDailyVoiceSample(sampleId);
+      await refreshStatus();
+      onToast?.("已删除该条日常样本");
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : String(err));
+    }
+  };
+
   if (!open) return null;
 
   const isDesktop = isTauriRuntime();
   const hasProfile = Boolean(status?.profile);
   const isPluginReady = Boolean(status?.installed);
+  const dailySamples = status?.samples ?? [];
+  const activeDailySampleId = status?.profile?.presetId.startsWith("daily:")
+    ? status.profile.presetId.slice("daily:".length)
+    : null;
 
   return (
     <div className="modal-backdrop" onClick={handleClose}>
@@ -551,12 +617,119 @@ export const VoiceCloneModal: React.FC<VoiceCloneModalProps> = ({
                 )}
               </section>
 
-              {/* Section 2: Preset Text Live Voice Enrollment */}
+              {/* Section 2: Daily Reading Passive Voice Sample Library */}
+              <section className="vc-card">
+                <div className="vc-card-head">
+                  <div className="vc-card-title">
+                    <Sparkles size={15} />
+                    <span>
+                      2. 日常跟读音色样本库（{dailySamples.length}/8）
+                    </span>
+                  </div>
+                  <label className="vc-inline-toggle">
+                    <input
+                      type="checkbox"
+                      checked={autoCollectVoice}
+                      onChange={(e) => onToggleAutoCollectVoice(e.target.checked)}
+                    />
+                    <span>跟读时自动采集</span>
+                  </label>
+                </div>
+
+                <p className="vc-desc">
+                  开启后，日常使用「语音跟读」流畅读完任意一段（4.5～22 秒）时，会自动把干声与对应台词存入本地样本库，按清晰度与时长自动打分，随时可选中一条一键设为「我的声音」。
+                </p>
+
+                {dailySamples.length === 0 ? (
+                  <div className="vc-empty-samples">
+                    {autoCollectVoice
+                      ? "暂无日常样本。平时打开「语音跟读」正常口播几段，高质量样本会自动积累在这里。"
+                      : "已关闭自动采集，打开上方开关后即可在日常跟读时自动积累样本。"}
+                  </div>
+                ) : (
+                  <div className="vc-sample-list">
+                    {dailySamples.map((sample, idx) => {
+                      const isActive = activeDailySampleId === sample.id;
+                      const isPlaying = playingSampleId === sample.id;
+                      const isActivating = activatingSampleId === sample.id;
+                      return (
+                        <div
+                          key={sample.id}
+                          className={`vc-sample-row ${isActive ? "is-active" : ""}`}
+                        >
+                          <div className="vc-sample-main">
+                            <div className="vc-sample-meta">
+                              <span className="vc-score-pill">
+                                质量 {sample.qualityScore} 分
+                              </span>
+                              {idx === 0 && (
+                                <span className="vc-best-pill">推荐</span>
+                              )}
+                              <span className="vc-sample-dur">
+                                {sample.durationSec.toFixed(1)}s
+                              </span>
+                            </div>
+                            <div
+                              className="vc-sample-text"
+                              title={sample.refText}
+                            >
+                              “{sample.refText}”
+                            </div>
+                          </div>
+                          <div className="vc-sample-actions">
+                            <button
+                              className="tool-btn"
+                              onClick={() => void handlePlayDailySample(sample)}
+                              title="试听该条样本"
+                            >
+                              {isPlaying ? (
+                                <Square size={11} />
+                              ) : (
+                                <Play size={11} />
+                              )}
+                              <span>{isPlaying ? "停止" : "试听"}</span>
+                            </button>
+                            <button
+                              className={`tool-btn ${
+                                isActive ? "voice-btn listening" : "primary-solid"
+                              }`}
+                              onClick={() =>
+                                void handleActivateDailySample(sample)
+                              }
+                              disabled={isActivating || isActive}
+                            >
+                              <CheckCircle2 size={12} />
+                              <span>
+                                {isActive
+                                  ? "使用中"
+                                  : isActivating
+                                    ? "启用中..."
+                                    : "设为我的声音"}
+                              </span>
+                            </button>
+                            <button
+                              className="icon-btn"
+                              onClick={() =>
+                                void handleDeleteDailySample(sample.id)
+                              }
+                              title="删除样本"
+                            >
+                              <Trash2 size={13} />
+                            </button>
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+              </section>
+
+              {/* Section 3: Preset Text Live Voice Enrollment */}
               <section className="vc-card">
                 <div className="vc-card-head">
                   <div className="vc-card-title">
                     <Mic size={15} />
-                    <span>2. 朗读预设文字 · 现场复刻音色</span>
+                    <span>3. 手动朗读校准文案（可选）</span>
                   </div>
                   <button
                     className="vc-link-btn"
@@ -677,12 +850,12 @@ export const VoiceCloneModal: React.FC<VoiceCloneModalProps> = ({
                 )}
               </section>
 
-              {/* Section 3: Instant Clone Test & Full Script Export */}
+              {/* Section 4: Instant Clone Test & Full Script Export */}
               <section className="vc-card">
                 <div className="vc-card-head">
                   <div className="vc-card-title">
                     <Volume2 size={15} />
-                    <span>3. 克隆效果试听与全文配音导出</span>
+                    <span>4. 克隆效果试听与全文配音导出</span>
                   </div>
                   {lastInferenceSec !== null && (
                     <span className="vc-badge ready">

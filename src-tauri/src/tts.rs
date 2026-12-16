@@ -24,6 +24,17 @@ pub struct VoiceProfile {
     pub audio_path: String,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VoiceSample {
+    pub id: String,
+    pub ref_text: String,
+    pub duration_sec: f64,
+    pub quality_score: u8,
+    pub created_at: String,
+    pub audio_path: String,
+}
+
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TtsPluginStatus {
@@ -37,6 +48,7 @@ pub struct TtsPluginStatus {
     pub use_mirror: bool,
     pub disk_usage_mb: f64,
     pub profile: Option<VoiceProfile>,
+    pub samples: Vec<VoiceSample>,
     pub native_recorder_supported: bool,
     pub plugin_dir: String,
 }
@@ -130,6 +142,14 @@ impl TtsManager {
 
     fn voices_dir(&self) -> PathBuf {
         self.plugin_root.join("voices")
+    }
+
+    fn samples_dir(&self) -> PathBuf {
+        self.voices_dir().join("samples")
+    }
+
+    fn samples_index_path(&self) -> PathBuf {
+        self.samples_dir().join("samples.json")
     }
 
     fn config_path(&self) -> PathBuf {
@@ -270,6 +290,7 @@ impl TtsManager {
             use_mirror: cfg.use_mirror,
             disk_usage_mb,
             profile: self.load_profile(),
+            samples: self.load_daily_samples(),
             native_recorder_supported: cfg!(target_os = "macos"),
             plugin_dir: self.plugin_root.to_string_lossy().into_owned(),
         }
@@ -705,6 +726,127 @@ impl TtsManager {
         let _ = fs::remove_file(self.profile_wav_path());
         let _ = fs::remove_file(self.profile_meta_path());
         let _ = fs::remove_file(self.pending_wav_path());
+        Ok(())
+    }
+
+    pub fn load_daily_samples(&self) -> Vec<VoiceSample> {
+        let raw = match fs::read_to_string(self.samples_index_path()) {
+            Ok(s) => s,
+            Err(_) => return Vec::new(),
+        };
+        let mut items: Vec<VoiceSample> = serde_json::from_str(&raw).unwrap_or_default();
+        items.retain(|s| Path::new(&s.audio_path).is_file());
+        items.sort_by(|a, b| {
+            b.quality_score
+                .cmp(&a.quality_score)
+                .then_with(|| b.created_at.cmp(&a.created_at))
+        });
+        items
+    }
+
+    fn save_daily_samples(&self, items: &[VoiceSample]) -> Result<(), String> {
+        fs::create_dir_all(self.samples_dir()).map_err(|e| e.to_string())?;
+        let text = serde_json::to_string_pretty(items).map_err(|e| e.to_string())?;
+        fs::write(self.samples_index_path(), text).map_err(|e| e.to_string())
+    }
+
+    pub fn capture_daily_sample(&self, ref_text: String) -> Result<Option<VoiceSample>, String> {
+        let trimmed_text = ref_text.trim().to_string();
+        if trimmed_text.chars().count() < 12 {
+            crate::speech::reset_capture_buffer();
+            return Ok(None);
+        }
+
+        fs::create_dir_all(self.samples_dir()).map_err(|e| e.to_string())?;
+        let ts = now_iso_string();
+        let id = format!("sample_{}", ts);
+        let wav_path = self.samples_dir().join(format!("{}.wav", id));
+
+        let Some((duration_sec, quality_score)) =
+            crate::speech::export_capture_wav(&wav_path, 4.5)
+        else {
+            return Ok(None);
+        };
+
+        let sample = VoiceSample {
+            id: id.clone(),
+            ref_text: trimmed_text,
+            duration_sec: (duration_sec * 10.0).round() / 10.0,
+            quality_score,
+            created_at: ts,
+            audio_path: wav_path.to_string_lossy().into_owned(),
+        };
+
+        let mut items = self.load_daily_samples();
+        // Avoid duplicating exact same ref_text: replace if new one is better or newer
+        if let Some(pos) = items.iter().position(|s| s.ref_text == sample.ref_text) {
+            if sample.quality_score >= items[pos].quality_score {
+                let old = items.remove(pos);
+                let _ = fs::remove_file(&old.audio_path);
+            } else {
+                let _ = fs::remove_file(&wav_path);
+                return Ok(None);
+            }
+        }
+        items.push(sample.clone());
+        items.sort_by(|a, b| {
+            b.quality_score
+                .cmp(&a.quality_score)
+                .then_with(|| b.created_at.cmp(&a.created_at))
+        });
+
+        // Keep top 8 highest-quality samples to stay lightweight on disk
+        while items.len() > 8 {
+            if let Some(dropped) = items.pop() {
+                let _ = fs::remove_file(&dropped.audio_path);
+            }
+        }
+
+        self.save_daily_samples(&items)?;
+        Ok(Some(sample))
+    }
+
+    pub fn read_daily_sample_audio_base64(&self, sample_id: &str) -> Result<String, String> {
+        let items = self.load_daily_samples();
+        let sample = items
+            .into_iter()
+            .find(|s| s.id == sample_id)
+            .ok_or_else(|| "未找到该音色样本".to_string())?;
+        let bytes = fs::read(&sample.audio_path).map_err(|e| format!("读取样本失败：{}", e))?;
+        Ok(BASE64.encode(&bytes))
+    }
+
+    pub fn activate_daily_sample(&self, sample_id: &str) -> Result<VoiceProfile, String> {
+        let items = self.load_daily_samples();
+        let sample = items
+            .into_iter()
+            .find(|s| s.id == sample_id)
+            .ok_or_else(|| "未找到该音色样本".to_string())?;
+
+        fs::create_dir_all(self.voices_dir()).map_err(|e| e.to_string())?;
+        let target_wav = self.profile_wav_path();
+        fs::copy(&sample.audio_path, &target_wav)
+            .map_err(|e| format!("启用音色样本失败：{}", e))?;
+
+        let profile = VoiceProfile {
+            preset_id: format!("daily:{}", sample.id),
+            ref_text: sample.ref_text,
+            duration_sec: sample.duration_sec,
+            created_at: now_iso_string(),
+            audio_path: target_wav.to_string_lossy().into_owned(),
+        };
+        let meta = serde_json::to_string_pretty(&profile).map_err(|e| e.to_string())?;
+        fs::write(self.profile_meta_path(), meta).map_err(|e| e.to_string())?;
+        Ok(profile)
+    }
+
+    pub fn delete_daily_sample(&self, sample_id: &str) -> Result<(), String> {
+        let mut items = self.load_daily_samples();
+        if let Some(pos) = items.iter().position(|s| s.id == sample_id) {
+            let removed = items.remove(pos);
+            let _ = fs::remove_file(&removed.audio_path);
+            self.save_daily_samples(&items)?;
+        }
         Ok(())
     }
 }

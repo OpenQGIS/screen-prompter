@@ -7,6 +7,10 @@ export interface ScriptSegment {
   id: number;
   text: string;
   isCueLabel: boolean;
+  /** Chapter heading (e.g. `【...】` or `# ...`) excluded from prompting & voice-following. */
+  isChapter: boolean;
+  /** Cleaned display title for quick-chapter navigation. */
+  chapterTitle?: string;
 }
 
 export interface RemoteInfo {
@@ -47,6 +51,15 @@ export interface VoiceProfile {
   audioPath: string;
 }
 
+export interface VoiceSample {
+  id: string;
+  refText: string;
+  durationSec: number;
+  qualityScore: number;
+  createdAt: string;
+  audioPath: string;
+}
+
 export interface TtsPluginStatus {
   installed: boolean;
   installing: boolean;
@@ -58,6 +71,7 @@ export interface TtsPluginStatus {
   useMirror: boolean;
   diskUsageMb: number;
   profile: VoiceProfile | null;
+  samples: VoiceSample[];
   nativeRecorderSupported: boolean;
   pluginDir: string;
 }
@@ -113,6 +127,7 @@ export interface PrompterSettings {
   recordingMode: boolean;
   clickThrough: boolean;
   speechLocale: SpeechLocale;
+  autoCollectVoice: boolean;
 }
 
 export const DEFAULT_SCRIPT = `欢迎使用「录屏提词器」！你可以直接点击上方「编辑」粘贴或导入自己的 Markdown / TXT 演讲稿。

@@ -5,7 +5,7 @@ mod tts;
 use remote::{start_remote_server, RemoteInfo, RemoteServerState, RemoteSyncState};
 use std::sync::Arc;
 use tauri::{AppHandle, Manager, RunEvent, State, Window};
-use tts::{TtsManager, TtsPluginStatus, TtsSynthesizeResult, VoiceProfile};
+use tts::{TtsManager, TtsPluginStatus, TtsSynthesizeResult, VoiceProfile, VoiceSample};
 
 #[tauri::command]
 fn set_stealth_mode(window: Window, enabled: bool) -> Result<(), String> {
@@ -150,6 +150,43 @@ fn voice_delete_profile(tts_mgr: State<'_, Arc<TtsManager>>) -> Result<(), Strin
     tts_mgr.delete_profile()
 }
 
+#[tauri::command]
+fn speech_reset_capture() {
+    speech::reset_capture_buffer();
+}
+
+#[tauri::command]
+fn voice_capture_daily_sample(
+    tts_mgr: State<'_, Arc<TtsManager>>,
+    ref_text: String,
+) -> Result<Option<VoiceSample>, String> {
+    tts_mgr.capture_daily_sample(ref_text)
+}
+
+#[tauri::command]
+fn voice_get_daily_sample_audio(
+    tts_mgr: State<'_, Arc<TtsManager>>,
+    sample_id: String,
+) -> Result<String, String> {
+    tts_mgr.read_daily_sample_audio_base64(&sample_id)
+}
+
+#[tauri::command]
+fn voice_activate_daily_sample(
+    tts_mgr: State<'_, Arc<TtsManager>>,
+    sample_id: String,
+) -> Result<VoiceProfile, String> {
+    tts_mgr.activate_daily_sample(&sample_id)
+}
+
+#[tauri::command]
+fn voice_delete_daily_sample(
+    tts_mgr: State<'_, Arc<TtsManager>>,
+    sample_id: String,
+) -> Result<(), String> {
+    tts_mgr.delete_daily_sample(&sample_id)
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let app = tauri::Builder::default()
@@ -188,7 +225,12 @@ pub fn run() {
             voice_commit_native_recording,
             voice_save_wav_base64,
             voice_get_sample_audio,
-            voice_delete_profile
+            voice_delete_profile,
+            speech_reset_capture,
+            voice_capture_daily_sample,
+            voice_get_daily_sample_audio,
+            voice_activate_daily_sample,
+            voice_delete_daily_sample
         ])
         .build(tauri::generate_context!())
         .expect("error while running tauri application");

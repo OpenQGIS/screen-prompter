@@ -33,6 +33,13 @@ mod platform {
         );
         fn speech_stop();
         fn speech_is_available() -> bool;
+        fn speech_reset_capture_buffer();
+        fn speech_export_capture_wav(
+            output_path_ptr: *const c_char,
+            min_duration_sec: f64,
+            out_duration_ptr: *mut f64,
+            out_quality_ptr: *mut u8,
+        ) -> bool;
     }
 
     static APP_HANDLE: OnceLock<Mutex<Option<AppHandle>>> = OnceLock::new();
@@ -100,6 +107,31 @@ mod platform {
             speech_stop();
         }
     }
+
+    pub fn reset_capture_buffer() {
+        unsafe {
+            speech_reset_capture_buffer();
+        }
+    }
+
+    pub fn export_capture_wav(path: &std::path::Path, min_duration_sec: f64) -> Option<(f64, u8)> {
+        let c_path = CString::new(path.to_string_lossy().as_ref()).ok()?;
+        let mut dur: f64 = 0.0;
+        let mut quality: u8 = 0;
+        let ok = unsafe {
+            speech_export_capture_wav(
+                c_path.as_ptr(),
+                min_duration_sec,
+                &mut dur as *mut f64,
+                &mut quality as *mut u8,
+            )
+        };
+        if ok {
+            Some((dur, quality))
+        } else {
+            None
+        }
+    }
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -122,6 +154,12 @@ mod platform {
     }
 
     pub fn stop() {}
+
+    pub fn reset_capture_buffer() {}
+
+    pub fn export_capture_wav(_path: &std::path::Path, _min_duration_sec: f64) -> Option<(f64, u8)> {
+        None
+    }
 }
 
 pub fn is_speech_supported() -> bool {
@@ -134,4 +172,12 @@ pub fn start_speech(app: AppHandle, locale: String) -> Result<(), String> {
 
 pub fn stop_speech() {
     platform::stop();
+}
+
+pub fn reset_capture_buffer() {
+    platform::reset_capture_buffer();
+}
+
+pub fn export_capture_wav(path: &std::path::Path, min_duration_sec: f64) -> Option<(f64, u8)> {
+    platform::export_capture_wav(path, min_duration_sec)
 }

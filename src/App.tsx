@@ -22,6 +22,7 @@ import {
   AudioWaveform,
   Volume2,
   Loader2,
+  Bookmark,
 } from "lucide-react";
 import {
   AppMode,
@@ -38,6 +39,7 @@ import {
   matchSpeechCursor,
 } from "./utils/speechMatcher";
 import {
+  captureDailyVoiceSample,
   clearGlobalShortcuts,
   getRemoteInfo,
   getTtsStatus,
@@ -46,6 +48,7 @@ import {
   listenSpeechStatus,
   listenSpeechTranscript,
   registerGlobalShortcuts,
+  resetSpeechCapture,
   setAlwaysOnTop,
   setClickThrough,
   setStealthMode,
@@ -72,7 +75,36 @@ const DEFAULT_SETTINGS: PrompterSettings = {
   recordingMode: false,
   clickThrough: false,
   speechLocale: "zh-CN",
+  autoCollectVoice: true,
 };
+
+const PHRASE_PUNCT_RE = /[，。！？；：、,.!?;:\n]/;
+
+/**
+ * Compute the end index of the immediate phrase right after `offset`
+ * so the speaker's eye locks onto the next ~1-2 seconds of speech
+ * instead of staring at an entire highlighted paragraph.
+ */
+function computeSpeechFocusEnd(text: string, offset: number): number {
+  const len = text.length;
+  if (offset >= len) return len;
+
+  const minLook = Math.min(len, offset + 6);
+  const maxLook = Math.min(len, offset + 22);
+
+  for (let i = minLook; i < maxLook; i++) {
+    if (PHRASE_PUNCT_RE.test(text[i])) {
+      return i + 1;
+    }
+  }
+
+  let end = Math.min(len, offset + 14);
+  // Avoid cutting an English/alphanumeric word in half
+  while (end < len && end < offset + 22 && /[A-Za-z0-9]/.test(text[end])) {
+    end++;
+  }
+  return end;
+}
 
 function loadInitialSettings(): PrompterSettings {
   try {
@@ -122,18 +154,73 @@ export default function App() {
   const segmentAudioRef = useRef<HTMLAudioElement | null>(null);
   const segmentAudioUrlRef = useRef<string | null>(null);
   const segmentRefs = useRef<Array<HTMLDivElement | null>>([]);
+  const chapterPillRefs = useRef<Record<number, HTMLButtonElement | null>>({});
   const speechAnchorRef = useRef<HTMLSpanElement | null>(null);
   const speechTokenRef = useRef<number>(0);
+  const prevSpeechLocaleRef = useRef(settings.speechLocale);
+  const autoCollectVoiceRef = useRef(settings.autoCollectVoice);
+  autoCollectVoiceRef.current = settings.autoCollectVoice;
+  const captureSegRef = useRef<{
+    segIdx: number;
+    startedClean: boolean;
+    captured: boolean;
+  } | null>(null);
   const toastTimerRef = useRef<number | null>(null);
   const lastScrollTimeRef = useRef<number>(0);
 
   const segments = useMemo(() => parseScriptToSegments(scriptText), [scriptText]);
+  const chapters = useMemo(
+    () =>
+      segments.reduce<Array<{ index: number; id: number; title: string }>>(
+        (acc, seg, idx) => {
+          if (seg.isChapter) {
+            acc.push({
+              index: idx,
+              id: seg.id,
+              title: seg.chapterTitle || seg.text,
+            });
+          }
+          return acc;
+        },
+        []
+      ),
+    [segments]
+  );
+  const { bodyCount, segmentOrderMap } = useMemo(() => {
+    const map = new Map<number, number>();
+    let count = 0;
+    for (const seg of segments) {
+      if (!seg.isChapter) {
+        count += 1;
+        map.set(seg.id, count);
+      }
+    }
+    return { bodyCount: count, segmentOrderMap: map };
+  }, [segments]);
+  const activeChapterIndex = useMemo(() => {
+    let active = -1;
+    for (const ch of chapters) {
+      if (ch.index <= currentIndex) {
+        active = ch.index;
+      } else {
+        break;
+      }
+    }
+    return active;
+  }, [chapters, currentIndex]);
+  const currentBodyOrder = useMemo(() => {
+    const seg = segments[currentIndex];
+    if (!seg || seg.isChapter) return 0;
+    return segmentOrderMap.get(seg.id) ?? 0;
+  }, [segments, currentIndex, segmentOrderMap]);
   const scriptTokens = useMemo(
     () => buildScriptTokens(segments, skippedIds),
     [segments, skippedIds]
   );
   const scriptTokensRef = useRef(scriptTokens);
   scriptTokensRef.current = scriptTokens;
+  const segmentsRef = useRef(segments);
+  segmentsRef.current = segments;
 
   // Keep ref in sync with state
   useEffect(() => {
@@ -174,19 +261,47 @@ export default function App() {
       const startTok = getSegmentStartToken(scriptTokensRef.current, clamped);
       speechTokenRef.current = startTok;
       setSpeechTokenIndex(startTok);
+      captureSegRef.current = {
+        segIdx: clamped,
+        startedClean: true,
+        captured: false,
+      };
+      void resetSpeechCapture();
     },
     [segments.length]
   );
 
-  // Keep currentIndex within bounds when script changes
+  // Keep currentIndex within bounds and never landing on a chapter header
   useEffect(() => {
     if (segments.length === 0) {
       setCurrentIndex(0);
       setSpeechTokenIndex(0);
-    } else if (currentIndex >= segments.length) {
-      jumpToSegment(segments.length - 1);
+      return;
     }
-  }, [segments.length, currentIndex, jumpToSegment]);
+    if (currentIndex >= segments.length || segments[currentIndex]?.isChapter) {
+      let target = -1;
+      const startFrom = currentIndex >= segments.length ? 0 : currentIndex;
+      for (let i = startFrom; i < segments.length; i++) {
+        if (!segments[i].isChapter && !skippedIds.has(segments[i].id)) {
+          target = i;
+          break;
+        }
+      }
+      if (target === -1) {
+        for (let i = 0; i < segments.length; i++) {
+          if (!segments[i].isChapter) {
+            target = i;
+            break;
+          }
+        }
+      }
+      if (target !== -1 && target !== currentIndex) {
+        jumpToSegment(target);
+      } else if (currentIndex >= segments.length) {
+        jumpToSegment(segments.length - 1);
+      }
+    }
+  }, [segments, skippedIds, currentIndex, jumpToSegment]);
 
   // Persist script, title, settings
   useEffect(() => {
@@ -242,6 +357,12 @@ export default function App() {
       speechTokenRef.current = segStart;
       setSpeechTokenIndex(segStart);
     }
+    captureSegRef.current = {
+      segIdx: currentIndex,
+      startedClean: speechTokenRef.current <= segStart + 2,
+      captured: false,
+    };
+    void resetSpeechCapture();
 
     try {
       setIsVoiceFollowing(true);
@@ -268,8 +389,10 @@ export default function App() {
     };
   }, []);
 
-  // Restart speech recognition when locale changes while active
+  // Restart speech recognition ONLY when locale actually changes while active
   useEffect(() => {
+    if (prevSpeechLocaleRef.current === settings.speechLocale) return;
+    prevSpeechLocaleRef.current = settings.speechLocale;
     if (!isVoiceFollowing) return;
     startSpeechRecognition(settings.speechLocale).catch(() => {});
   }, [settings.speechLocale, isVoiceFollowing]);
@@ -289,15 +412,64 @@ export default function App() {
       const nextCursor = matchSpeechCursor(tokens, prevCursor, text);
 
       if (nextCursor > prevCursor) {
+        const prevToken =
+          tokens[Math.min(prevCursor, tokens.length - 1)] ||
+          tokens[tokens.length - 1];
+        const prevSegIdx = prevToken?.segmentIndex ?? -1;
+
         speechTokenRef.current = nextCursor;
         setSpeechTokenIndex(nextCursor);
 
+        const finishedAll = nextCursor >= tokens.length;
         // Advance active segment as soon as we cross into the next segment
         const activeToken =
           tokens[Math.min(nextCursor, tokens.length - 1)] ||
           tokens[tokens.length - 1];
+        const nextSegIdx = activeToken?.segmentIndex ?? prevSegIdx;
+
         if (activeToken) {
-          setCurrentIndex(activeToken.segmentIndex);
+          setCurrentIndex(nextSegIdx);
+        }
+
+        // Passive daily voice sample collection: when speaker cleanly finishes a segment
+        const crossedSegment = nextSegIdx > prevSegIdx && prevSegIdx >= 0;
+        if (crossedSegment || (finishedAll && prevSegIdx >= 0)) {
+          const cap = captureSegRef.current;
+          const finishedSeg = segmentsRef.current[prevSegIdx];
+          if (
+            autoCollectVoiceRef.current &&
+            cap &&
+            cap.segIdx === prevSegIdx &&
+            cap.startedClean &&
+            !cap.captured &&
+            finishedSeg &&
+            !finishedSeg.isChapter &&
+            finishedSeg.text.length >= 12
+          ) {
+            cap.captured = true;
+            void captureDailyVoiceSample(finishedSeg.text).then((saved) => {
+              if (saved) {
+                showToast(
+                  `已自动收录日常音色样本（${saved.durationSec.toFixed(1)}s · 质量 ${saved.qualityScore} 分）`
+                );
+                getTtsStatus()
+                  .then((s) => {
+                    if (s) setTtsStatus(s);
+                  })
+                  .catch(() => {});
+              }
+            });
+          } else {
+            void resetSpeechCapture();
+          }
+
+          if (crossedSegment) {
+            captureSegRef.current = {
+              segIdx: nextSegIdx,
+              startedClean: true,
+              captured: false,
+            };
+          }
         }
       }
     }).then((fn) => {
@@ -324,13 +496,13 @@ export default function App() {
     };
   }, [showToast]);
 
-  // Find next/prev non-skipped segment index
+  // Find next/prev non-chapter, non-skipped segment index
   const findNextActiveIndex = useCallback(
     (fromIdx: number, skipped: Set<number> = skippedIds): number => {
       for (let i = fromIdx + 1; i < segments.length; i++) {
-        if (!skipped.has(segments[i].id)) return i;
+        if (!segments[i].isChapter && !skipped.has(segments[i].id)) return i;
       }
-      return Math.min(fromIdx, Math.max(0, segments.length - 1));
+      return Math.min(Math.max(0, fromIdx), Math.max(0, segments.length - 1));
     },
     [segments, skippedIds]
   );
@@ -338,11 +510,52 @@ export default function App() {
   const findPrevActiveIndex = useCallback(
     (fromIdx: number, skipped: Set<number> = skippedIds): number => {
       for (let i = fromIdx - 1; i >= 0; i--) {
-        if (!skipped.has(segments[i].id)) return i;
+        if (!segments[i].isChapter && !skipped.has(segments[i].id)) return i;
       }
       return Math.max(0, fromIdx);
     },
     [segments, skippedIds]
+  );
+
+  const hasNextActive = useMemo(
+    () =>
+      segments.some(
+        (seg, idx) =>
+          idx > currentIndex && !seg.isChapter && !skippedIds.has(seg.id)
+      ),
+    [segments, currentIndex, skippedIds]
+  );
+
+  const hasPrevActive = useMemo(
+    () =>
+      segments.some(
+        (seg, idx) =>
+          idx < currentIndex && !seg.isChapter && !skippedIds.has(seg.id)
+      ),
+    [segments, currentIndex, skippedIds]
+  );
+
+  // Jump to the first promptable segment under a chapter heading
+  const jumpToChapter = useCallback(
+    (chapterSegIdx: number) => {
+      for (let i = chapterSegIdx + 1; i < segments.length; i++) {
+        if (!segments[i].isChapter && !skippedIds.has(segments[i].id)) {
+          jumpToSegment(i);
+          return;
+        }
+      }
+      // Fallback: if all following segments are skipped, pick first non-chapter after it
+      for (let i = chapterSegIdx + 1; i < segments.length; i++) {
+        if (!segments[i].isChapter) {
+          jumpToSegment(i);
+          return;
+        }
+      }
+      // Trailing chapter with no body below it: just scroll chapter header into view
+      const el = segmentRefs.current[chapterSegIdx];
+      el?.scrollIntoView({ behavior: "smooth", block: "center" });
+    },
+    [segments, skippedIds, jumpToSegment]
   );
 
   // Navigation actions
@@ -395,15 +608,24 @@ export default function App() {
       return;
     }
     jumpToSegment(target);
-    showToast(`已跳过，定位到第 ${target + 1} 段`);
-  }, [segments.length, currentIndex, findNextActiveIndex, jumpToSegment, showToast]);
+    const targetOrder = segmentOrderMap.get(segments[target]?.id) ?? target + 1;
+    showToast(`已跳过，定位到第 ${targetOrder} 段`);
+  }, [
+    segments,
+    currentIndex,
+    findNextActiveIndex,
+    jumpToSegment,
+    segmentOrderMap,
+    showToast,
+  ]);
 
   const handleReset = useCallback(() => {
     setIsPlaying(false);
     const firstActive = findNextActiveIndex(-1);
     jumpToSegment(firstActive);
-    showToast(`已回到第 ${firstActive + 1} 段`);
-  }, [findNextActiveIndex, jumpToSegment, showToast]);
+    const firstOrder = segmentOrderMap.get(segments[firstActive]?.id) ?? 1;
+    showToast(`已回到第 ${firstOrder} 段`);
+  }, [findNextActiveIndex, jumpToSegment, segmentOrderMap, segments, showToast]);
 
   const handleStop = useCallback(() => {
     setIsPlaying(false);
@@ -458,16 +680,16 @@ export default function App() {
     });
   }, [showToast]);
 
-  // Auto-advance timer when timed play is active
+  // Auto-advance timer when timed play is active (skips chapter headings & skipped segments)
   useEffect(() => {
     if (!isPlaying || appMode !== "prompter" || segments.length === 0) return;
     const id = window.setInterval(() => {
       setCurrentIndex((prev) => {
-        if (prev >= segments.length - 1) {
+        const next = findNextActiveIndex(prev);
+        if (next === prev) {
           setIsPlaying(false);
           return prev;
         }
-        const next = prev + 1;
         const startTok = getSegmentStartToken(scriptTokensRef.current, next);
         speechTokenRef.current = startTok;
         setSpeechTokenIndex(startTok);
@@ -475,7 +697,18 @@ export default function App() {
       });
     }, settings.autoAdvanceSeconds * 1000);
     return () => window.clearInterval(id);
-  }, [isPlaying, appMode, segments.length, settings.autoAdvanceSeconds]);
+  }, [isPlaying, appMode, segments.length, settings.autoAdvanceSeconds, findNextActiveIndex]);
+
+  // Keep active chapter pill visible in horizontal quick-chapter bar
+  useEffect(() => {
+    if (appMode !== "prompter" || activeChapterIndex < 0) return;
+    const pill = chapterPillRefs.current[activeChapterIndex];
+    pill?.scrollIntoView({
+      behavior: "smooth",
+      inline: "nearest",
+      block: "nearest",
+    });
+  }, [activeChapterIndex, appMode]);
 
   // Smooth scroll: during voice following, track the live word anchor; otherwise track active segment
   useEffect(() => {
@@ -563,11 +796,12 @@ export default function App() {
   // Sync state to LAN phone remote whenever it changes
   useEffect(() => {
     const currentText = segments[currentIndex]?.text || "";
-    const nextText = segments[currentIndex + 1]?.text || "";
+    const nextIdx = findNextActiveIndex(currentIndex);
+    const nextText = nextIdx !== currentIndex ? segments[nextIdx]?.text || "" : "";
     syncRemoteState({
       title: docTitle,
-      currentIndex,
-      totalSegments: segments.length,
+      currentIndex: currentBodyOrder > 0 ? currentBodyOrder - 1 : 0,
+      totalSegments: bodyCount,
       isPlaying: isPlaying || isVoiceFollowing,
       stealthMode: settings.recordingMode,
       clickThrough: settings.clickThrough,
@@ -577,7 +811,10 @@ export default function App() {
   }, [
     docTitle,
     currentIndex,
+    currentBodyOrder,
+    bodyCount,
     segments,
+    findNextActiveIndex,
     isPlaying,
     isVoiceFollowing,
     settings.recordingMode,
@@ -829,7 +1066,7 @@ export default function App() {
 
         <div className="top-right">
           <span className="segment-counter">
-            第 {segments.length > 0 ? currentIndex + 1 : 0}/{segments.length} 段
+            第 {currentBodyOrder}/{bodyCount} 段
           </span>
 
           <div
@@ -847,10 +1084,16 @@ export default function App() {
           <button
             className={`pair-btn ${ttsStatus?.profile ? "voice-ready-btn" : ""}`}
             onClick={() => setShowVoiceModal(true)}
-            title="现场朗读预设文字复刻你的声音，并用自己的声音朗读/导出配音"
+            title="管理日常自动采集的音色样本库，或现场录制复刻你的声音"
           >
             <AudioWaveform size={13} />
-            <span>{ttsStatus?.profile ? "我的声音 ✓" : "我的声音"}</span>
+            <span>
+              {ttsStatus?.profile
+                ? "我的声音 ✓"
+                : (ttsStatus?.samples?.length ?? 0) > 0
+                  ? `我的声音 (${ttsStatus!.samples.length})`
+                  : "我的声音"}
+            </span>
           </button>
 
           <button
@@ -962,7 +1205,7 @@ export default function App() {
             <button
               className="stepper-btn"
               onClick={goPrev}
-              disabled={currentIndex <= 0}
+              disabled={!hasPrevActive}
               title="上一段 (↑)"
             >
               <ChevronUp size={15} />
@@ -970,7 +1213,7 @@ export default function App() {
             <button
               className="stepper-btn"
               onClick={goNext}
-              disabled={currentIndex >= segments.length - 1}
+              disabled={!hasNextActive}
               title="下一段 (↓)"
             >
               <ChevronDown size={15} />
@@ -978,7 +1221,7 @@ export default function App() {
             <button
               className="tool-btn skip-btn"
               onClick={skipCurrentSegment}
-              disabled={currentIndex >= segments.length - 1}
+              disabled={!hasNextActive}
               title="快速跳过当前段 (Tab / S / 全局 Cmd+Shift+→)"
             >
               <SkipForward size={13} />
@@ -1028,6 +1271,34 @@ export default function App() {
         </div>
       </div>
 
+      {/* Quick Chapter Navigation Bar */}
+      {appMode === "prompter" && chapters.length > 0 && (
+        <nav className="chapter-bar" aria-label="快速章节跳转">
+          <span className="chapter-bar-label">
+            <Bookmark size={12} />
+            <span>章节</span>
+          </span>
+          <div className="chapter-pills">
+            {chapters.map((ch) => {
+              const isActive = ch.index === activeChapterIndex;
+              return (
+                <button
+                  key={ch.id}
+                  ref={(el) => {
+                    chapterPillRefs.current[ch.index] = el;
+                  }}
+                  className={`chapter-pill ${isActive ? "active" : ""}`}
+                  onClick={() => jumpToChapter(ch.index)}
+                  title={ch.title}
+                >
+                  {ch.title}
+                </button>
+              );
+            })}
+          </div>
+        </nav>
+      )}
+
       {/* Main Content Area */}
       <main className="main-area">
         {appMode === "edit" ? (
@@ -1061,7 +1332,8 @@ export default function App() {
             />
             <div className="editor-footer">
               <span>
-                共 {segments.length} 段 · {scriptText.length} 字 · 用「空行」自动分段
+                {chapters.length > 0 ? `共 ${chapters.length} 章 · ` : ""}
+                {bodyCount} 段 · {scriptText.length} 字 · 用「空行」分段，独行【标题】或 # 标题 自动识别为快速章节（不提词）
               </span>
             </div>
           </div>
@@ -1069,10 +1341,33 @@ export default function App() {
           <div className={`prompter-layout mode-${viewMode}`}>
             {viewMode === "outline" && (
               <aside className="outline-sidebar">
-                <div className="outline-title">段落大纲 ({segments.length})</div>
+                <div className="outline-title">
+                  {chapters.length > 0
+                    ? `大纲（${chapters.length} 章 · ${bodyCount} 段）`
+                    : `段落大纲 (${bodyCount})`}
+                </div>
                 <div className="outline-list">
                   {segments.map((seg, idx) => {
+                    if (seg.isChapter) {
+                      const isActiveChapter = idx === activeChapterIndex;
+                      return (
+                        <button
+                          key={seg.id}
+                          className={`outline-item outline-chapter ${
+                            isActiveChapter ? "active-chapter" : ""
+                          }`}
+                          onClick={() => jumpToChapter(idx)}
+                          title={seg.chapterTitle || seg.text}
+                        >
+                          <Bookmark size={12} className="outline-chapter-icon" />
+                          <span className="outline-preview">
+                            {seg.chapterTitle || seg.text}
+                          </span>
+                        </button>
+                      );
+                    }
                     const isSkipped = skippedIds.has(seg.id);
+                    const orderNum = segmentOrderMap.get(seg.id) ?? idx + 1;
                     return (
                       <button
                         key={seg.id}
@@ -1094,7 +1389,7 @@ export default function App() {
                           if (!isSkipped) jumpToSegment(idx);
                         }}
                       >
-                        <span className="outline-num">{idx + 1}</span>
+                        <span className="outline-num">{orderNum}</span>
                         <span className="outline-preview">{seg.text}</span>
                       </button>
                     );
@@ -1103,7 +1398,36 @@ export default function App() {
               </aside>
             )}
 
-            <section className="prompter-canvas">
+            <section
+              className={`prompter-canvas ${isVoiceFollowing ? "voice-active" : ""}`}
+            >
+              {isVoiceFollowing && (
+                <div className="voice-floating-banner" role="status" aria-live="polite">
+                  <span className="voice-wave" aria-hidden="true">
+                    <span />
+                    <span />
+                    <span />
+                  </span>
+                  <span className="voice-banner-state">
+                    {voiceState === "requesting"
+                      ? "正在启动语音识别..."
+                      : "语音识别中"}
+                  </span>
+                  {liveTranscript && voiceState !== "requesting" && (
+                    <span className="voice-banner-transcript">
+                      「{liveTranscript}」
+                    </span>
+                  )}
+                  <button
+                    className="voice-banner-stop"
+                    onClick={toggleVoiceFollow}
+                    title="停止语音识别"
+                  >
+                    停止
+                  </button>
+                </div>
+              )}
+
               {segments.length === 0 ? (
                 <div className="empty-state">
                   <p>当前文稿为空</p>
@@ -1123,6 +1447,31 @@ export default function App() {
                   }}
                 >
                   {segments.map((seg, idx) => {
+                    if (seg.isChapter) {
+                      const isActiveChapter = idx === activeChapterIndex;
+                      return (
+                        <div
+                          key={seg.id}
+                          ref={(el) => {
+                            segmentRefs.current[idx] = el;
+                          }}
+                          className={`segment-chapter-divider ${
+                            isActiveChapter ? "is-active-chapter" : ""
+                          }`}
+                          onClick={() => jumpToChapter(idx)}
+                          title="章节标记（不参与提词与语音跟读，点击跳到本节第一段）"
+                        >
+                          <span className="chapter-divider-badge">
+                            <Bookmark size={12} />
+                            <span>章节</span>
+                          </span>
+                          <span className="chapter-divider-title">
+                            {seg.chapterTitle || seg.text}
+                          </span>
+                        </div>
+                      );
+                    }
+
                     const isSkipped = skippedIds.has(seg.id);
                     const isCurrent = idx === currentIndex && !isSkipped;
                     const stateClass = isSkipped
@@ -1141,7 +1490,7 @@ export default function App() {
                         }}
                         className={`segment-block ${stateClass} ${
                           seg.isCueLabel ? "is-cue-label" : ""
-                        }`}
+                        } ${isCurrent && isVoiceFollowing ? "is-voice-focus" : ""}`}
                         onClick={() => {
                           if (!isSkipped) jumpToSegment(idx);
                         }}
@@ -1200,19 +1549,39 @@ export default function App() {
                           </button>
                         </div>
 
-                        {isCurrent && currentCharOffset > 0 ? (
-                          <>
-                            <span className="spoken-prefix">
-                              {seg.text.slice(0, currentCharOffset)}
-                            </span>
-                            <span
-                              ref={speechAnchorRef}
-                              className="speech-anchor"
-                            />
-                            <span className="unspoken-rest">
-                              {seg.text.slice(currentCharOffset)}
-                            </span>
-                          </>
+                        {isCurrent && (isVoiceFollowing || currentCharOffset > 0) ? (
+                          (() => {
+                            const focusEnd = computeSpeechFocusEnd(
+                              seg.text,
+                              currentCharOffset
+                            );
+                            return (
+                              <>
+                                {currentCharOffset > 0 && (
+                                  <span className="spoken-prefix">
+                                    {seg.text.slice(0, currentCharOffset)}
+                                  </span>
+                                )}
+                                <span
+                                  ref={speechAnchorRef}
+                                  className={`speech-anchor ${
+                                    isVoiceFollowing ? "voice-caret" : ""
+                                  }`}
+                                  aria-hidden="true"
+                                />
+                                {focusEnd > currentCharOffset && (
+                                  <span className="speech-focus-chunk">
+                                    {seg.text.slice(currentCharOffset, focusEnd)}
+                                  </span>
+                                )}
+                                {focusEnd < seg.text.length && (
+                                  <span className="speech-rest-muted">
+                                    {seg.text.slice(focusEnd)}
+                                  </span>
+                                )}
+                              </>
+                            );
+                          })()
                         ) : (
                           seg.text
                         )}
@@ -1243,9 +1612,13 @@ export default function App() {
         onClose={() => setShowVoiceModal(false)}
         docTitle={docTitle}
         fullScriptText={segments
-          .filter((s) => !skippedIds.has(s.id))
+          .filter((s) => !s.isChapter && !skippedIds.has(s.id))
           .map((s) => s.text)
           .join("\n")}
+        autoCollectVoice={settings.autoCollectVoice}
+        onToggleAutoCollectVoice={(enabled) =>
+          updateSettings({ autoCollectVoice: enabled })
+        }
         onStatusChange={setTtsStatus}
         onToast={showToast}
       />

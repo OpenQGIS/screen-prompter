@@ -15,6 +15,7 @@ import {
   TtsSynthesizeResult,
   VoiceProfile,
   VoiceRecordStatusEvent,
+  VoiceSample,
 } from "../types";
 
 export function isTauriRuntime(): boolean {
@@ -259,6 +260,43 @@ export async function getVoiceSampleAudio(pending = false): Promise<string> {
 export async function deleteVoiceProfile(): Promise<void> {
   if (!isTauriRuntime()) return;
   await invoke("voice_delete_profile");
+}
+
+export async function resetSpeechCapture(): Promise<void> {
+  if (!isTauriRuntime()) return;
+  try {
+    await invoke("speech_reset_capture");
+  } catch {
+    // ignore
+  }
+}
+
+export async function captureDailyVoiceSample(
+  refText: string
+): Promise<VoiceSample | null> {
+  if (!isTauriRuntime()) return null;
+  try {
+    return await invoke<VoiceSample | null>("voice_capture_daily_sample", {
+      refText,
+    });
+  } catch {
+    return null;
+  }
+}
+
+export async function getDailyVoiceSampleAudio(sampleId: string): Promise<string> {
+  return invoke<string>("voice_get_daily_sample_audio", { sampleId });
+}
+
+export async function activateDailyVoiceSample(
+  sampleId: string
+): Promise<VoiceProfile> {
+  return invoke<VoiceProfile>("voice_activate_daily_sample", { sampleId });
+}
+
+export async function deleteDailyVoiceSample(sampleId: string): Promise<void> {
+  if (!isTauriRuntime()) return;
+  await invoke("voice_delete_daily_sample", { sampleId });
 }
 
 export async function listenTtsInstallProgress(
