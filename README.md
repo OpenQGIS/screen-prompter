@@ -6,10 +6,10 @@
 
 | 平台 | 直接下载 | 说明 |
 | :--- | :--- | :--- |
-| **Windows 安装版（推荐）** | [下载 Windows-x64-setup.exe](https://github.com/OpenQGIS/screen-prompter/releases/latest/download/ScreenPrompter-Windows-x64-setup.exe) | 标准 NSIS 安装版，覆盖安装即可升级 |
-| **Windows 绿色便携版** | [下载 Windows-x64-portable.zip](https://github.com/OpenQGIS/screen-prompter/releases/latest/download/ScreenPrompter-Windows-x64-portable.zip) | 免安装绿色版，解压即用 |
-| **macOS 安装镜像（推荐）** | [下载 macOS-universal.dmg](https://github.com/OpenQGIS/screen-prompter/releases/latest/download/ScreenPrompter-macOS-universal.dmg) | Universal 通用包（Apple Silicon + Intel），打开拖入「应用程序」 |
-| **macOS 绿色应用包** | [下载 macOS-universal.app.zip](https://github.com/OpenQGIS/screen-prompter/releases/latest/download/ScreenPrompter-macOS-universal.app.zip) | 解压直接获得 `录屏提词器.app` |
+| **Windows 安装版（推荐）** | [下载 Windows-x64-setup.exe](https://github.com/OpenQGIS/screen-prompter/releases/download/v0.1.0/ScreenPrompter-v0.1.0-Windows-x64-setup.exe) | 标准 NSIS 安装版，覆盖安装即可升级 |
+| **Windows 绿色便携版** | [下载 Windows-x64-portable.zip](https://github.com/OpenQGIS/screen-prompter/releases/download/v0.1.0/ScreenPrompter-v0.1.0-Windows-x64-portable.zip) | 免安装绿色版，解压即用 |
+| **macOS 安装镜像（推荐）** | [下载 macOS-universal.dmg](https://github.com/OpenQGIS/screen-prompter/releases/download/v0.1.0/ScreenPrompter-v0.1.0-macOS-universal.dmg) | Universal 通用包（Apple Silicon + Intel），打开拖入「应用程序」 |
+| **macOS 绿色应用包** | [下载 macOS-universal.app.zip](https://github.com/OpenQGIS/screen-prompter/releases/download/v0.1.0/ScreenPrompter-v0.1.0-macOS-universal.app.zip) | 解压直接获得 `录屏提词器.app` |
 
 ## 核心特性
 
