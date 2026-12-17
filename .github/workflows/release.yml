@@ -1,0 +1,282 @@
+name: Build & Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      publish_release:
+        description: "构建完成后发布到 GitHub Release（默认仅构建并上传 Artifacts）"
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+jobs:
+  check-gate:
+    name: Release Gate Check
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+      tag: ${{ steps.meta.outputs.tag }}
+      prerelease: ${{ steps.meta.outputs.prerelease }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Validate version & tag gate
+        id: meta
+        run: |
+          VERSION=$(jq -r '.version' src-tauri/tauri.conf.json)
+          TAG="v$VERSION"
+          if [[ "${{ github.event_name }}" == "push" && "${{ github.ref_name }}" != "$TAG" ]]; then
+            echo "::error::Tag (${{ github.ref_name }}) 与 src-tauri/tauri.conf.json 版本 ($TAG) 不一致，请先同步版本号再打标签。"
+            exit 1
+          fi
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          if [[ "$VERSION" == *-* ]]; then
+            echo "prerelease=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "prerelease=false" >> "$GITHUB_OUTPUT"
+          fi
+
+  build-windows:
+    name: Build Windows (exe & portable zip)
+    needs: [check-gate]
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Rust cache
+        uses: swatinem/rust-cache@v2
+        with:
+          workspaces: "./src-tauri -> target"
+
+      - name: Install frontend dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Build Windows NSIS installer & binary
+        run: pnpm tauri build --bundles nsis
+
+      - name: Package Windows setup.exe & portable.zip
+        shell: pwsh
+        run: |
+          $nsis = Get-ChildItem "src-tauri/target/release/bundle/nsis/*-setup.exe" | Select-Object -First 1
+          if (-not $nsis) { throw "NSIS setup.exe not found" }
+          Copy-Item $nsis.FullName "ScreenPrompter-Windows-x64-setup.exe"
+
+          $exe = "src-tauri/target/release/screen-prompter.exe"
+          if (-not (Test-Path $exe)) { throw "screen-prompter.exe not found" }
+          $stage = "dist_portable/ScreenPrompter"
+          New-Item -ItemType Directory -Force -Path $stage | Out-Null
+          Copy-Item $exe "$stage/ScreenPrompter.exe"
+          Compress-Archive -Path $stage -DestinationPath "ScreenPrompter-Windows-x64-portable.zip" -Force
+
+      - name: Upload Windows artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: ScreenPrompter-Windows-x64
+          path: |
+            ScreenPrompter-Windows-x64-setup.exe
+            ScreenPrompter-Windows-x64-portable.zip
+          if-no-files-found: error
+
+  build-macos:
+    name: Build macOS Universal (dmg & app.zip)
+    needs: [check-gate]
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+
+      - name: Install Rust stable (Universal)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+
+      - name: Rust cache
+        uses: swatinem/rust-cache@v2
+        with:
+          workspaces: "./src-tauri -> target"
+
+      - name: Install frontend dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Build macOS Universal .app
+        run: pnpm tauri build --bundles app --target universal-apple-darwin
+
+      - name: Package macOS .app.zip & .dmg
+        run: |
+          APP_PATH=$(find src-tauri/target/universal-apple-darwin/release/bundle/macos -maxdepth 1 -name "*.app" | head -n 1)
+          if [ -z "$APP_PATH" ]; then
+            echo "::error::macOS .app bundle not found"
+            exit 1
+          fi
+          echo "Found app bundle: $APP_PATH"
+
+          # Package .app cleanly as .app.zip (preserves symlinks & macOS metadata)
+          ditto -c -k --sequesterRsrc --keepParent "$APP_PATH" "ScreenPrompter-macOS-universal.app.zip"
+
+          # Package .dmg via hdiutil (reliable on headless CI runners)
+          hdiutil create \
+            -volname "录屏提词器" \
+            -srcfolder "$APP_PATH" \
+            -ov -format UDZO \
+            "ScreenPrompter-macOS-universal.dmg"
+
+      - name: Upload macOS artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: ScreenPrompter-macOS-universal
+          path: |
+            ScreenPrompter-macOS-universal.dmg
+            ScreenPrompter-macOS-universal.app.zip
+          if-no-files-found: error
+
+  publish-release:
+    name: Publish GitHub Release
+    needs: [check-gate, build-windows, build-macos]
+    if: github.event_name == 'push' || inputs.publish_release == true
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download build artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Rename versioned release assets
+        env:
+          TAG: ${{ needs.check-gate.outputs.tag }}
+        run: |
+          mv release-assets/ScreenPrompter-Windows-x64-setup.exe "release-assets/ScreenPrompter-${TAG}-Windows-x64-setup.exe"
+          mv release-assets/ScreenPrompter-Windows-x64-portable.zip "release-assets/ScreenPrompter-${TAG}-Windows-x64-portable.zip"
+          mv release-assets/ScreenPrompter-macOS-universal.dmg "release-assets/ScreenPrompter-${TAG}-macOS-universal.dmg"
+          mv release-assets/ScreenPrompter-macOS-universal.app.zip "release-assets/ScreenPrompter-${TAG}-macOS-universal.app.zip"
+          ls -lh release-assets
+
+      - name: Build release notes from CHANGELOG
+        env:
+          TAG: ${{ needs.check-gate.outputs.tag }}
+        run: |
+          python3 - <<'PY'
+          import os, re
+          tag = os.environ["TAG"]
+          notes = ""
+          if os.path.exists("CHANGELOG.md"):
+              with open("CHANGELOG.md", "r", encoding="utf-8") as f:
+                  content = f.read()
+              m = re.search(rf"^## \[{re.escape(tag)}\][^\n]*\n(.*?)(?=^## \[|\Z)", content, re.M | re.S)
+              if m:
+                  notes = m.group(1).strip()
+          if not notes:
+              notes = "- 常规体验优化与问题修复。"
+
+          repo = "OpenQGIS/screen-prompter"
+          lines = [
+              f"[![Release](https://img.shields.io/github/v/release/{repo}?label=Screen%20Prompter&color=4c1)](https://github.com/{repo}/releases/tag/{tag})",
+              f"[![Downloads](https://img.shields.io/github/downloads/{repo}/total?label=downloads&color=brightgreen)](https://github.com/{repo}/releases)",
+              "",
+              f"### {tag} 更新日志",
+              "",
+              notes,
+              "",
+              "### 一键下载",
+              "",
+              "| 平台 | 直接下载 | 说明 |",
+              "| :--- | :--- | :--- |",
+              f"| **[Windows 安装版（推荐）](https://github.com/{repo}/releases/download/{tag}/ScreenPrompter-{tag}-Windows-x64-setup.exe)** | [![Download Windows Setup](https://img.shields.io/badge/Windows%20安装版-点击下载%20.exe-0078D6?logo=windows&logoColor=white)](https://github.com/{repo}/releases/download/{tag}/ScreenPrompter-{tag}-Windows-x64-setup.exe) | 标准 NSIS 安装程序，覆盖安装即可平滑升级 |",
+              f"| **[Windows 绿色便携版](https://github.com/{repo}/releases/download/{tag}/ScreenPrompter-{tag}-Windows-x64-portable.zip)** | [![Download Windows Portable](https://img.shields.io/badge/Windows%20便携版-点击下载%20.zip-005A9E?logo=windows&logoColor=white)](https://github.com/{repo}/releases/download/{tag}/ScreenPrompter-{tag}-Windows-x64-portable.zip) | 免安装绿色版，解压即用 |",
+              f"| **[macOS 安装镜像（推荐）](https://github.com/{repo}/releases/download/{tag}/ScreenPrompter-{tag}-macOS-universal.dmg)** | [![Download macOS DMG](https://img.shields.io/badge/macOS%20镜像-点击下载%20.dmg-333333?logo=apple&logoColor=white)](https://github.com/{repo}/releases/download/{tag}/ScreenPrompter-{tag}-macOS-universal.dmg) | Universal 通用包（支持 Apple Silicon 与 Intel），打开拖入「应用程序」即可 |",
+              f"| **[macOS 绿色应用包](https://github.com/{repo}/releases/download/{tag}/ScreenPrompter-{tag}-macOS-universal.app.zip)** | [![Download macOS App](https://img.shields.io/badge/macOS%20应用包-点击下载%20.app.zip-555555?logo=apple&logoColor=white)](https://github.com/{repo}/releases/download/{tag}/ScreenPrompter-{tag}-macOS-universal.app.zip) | 解压直接得到 `录屏提词器.app` |",
+              "",
+              "<details>",
+              "<summary>首次运行与权限说明</summary>",
+              "",
+              "- **Windows SmartScreen 提示**：未购买商业代码签名证书，首次运行如遇系统拦截，点击「更多信息 → 仍要运行」即可。",
+              "- **macOS 首次打开提示「已损坏」或未验证开发者**：在终端执行 `xattr -cr /Applications/录屏提词器.app` 后打开即可。",
+              "- **macOS 语音跟读权限**：首次开启「语音跟读」时请允许 **麦克风** 与 **语音识别** 权限。",
+              "- **完整更新日志**：查看 [CHANGELOG.md](https://github.com/OpenQGIS/screen-prompter/blob/main/CHANGELOG.md)。",
+              "",
+              "</details>",
+              "",
+          ]
+          with open("release-body.md", "w", encoding="utf-8") as f:
+              f.write("\n".join(lines))
+          PY
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          tag_name: ${{ needs.check-gate.outputs.tag }}
+          name: "录屏提词器 ${{ needs.check-gate.outputs.tag }}"
+          draft: false
+          prerelease: ${{ needs.check-gate.outputs.prerelease == 'true' }}
+          fail_on_unmatched_files: true
+          body_path: release-body.md
+          files: |
+            release-assets/ScreenPrompter-${{ needs.check-gate.outputs.tag }}-Windows-x64-setup.exe
+            release-assets/ScreenPrompter-${{ needs.check-gate.outputs.tag }}-Windows-x64-portable.zip
+            release-assets/ScreenPrompter-${{ needs.check-gate.outputs.tag }}-macOS-universal.dmg
+            release-assets/ScreenPrompter-${{ needs.check-gate.outputs.tag }}-macOS-universal.app.zip
+
+      - name: Update README download links
+        if: needs.check-gate.outputs.prerelease != 'true'
+        env:
+          TAG: ${{ needs.check-gate.outputs.tag }}
+        run: |
+          git fetch origin main
+          git checkout -B main origin/main
+          python3 - <<'PY'
+          import os, re
+          tag = os.environ["TAG"]
+          repo = "OpenQGIS/screen-prompter"
+          with open("README.md", "r", encoding="utf-8") as f:
+              text = f.read()
+          for suffix in [
+              "Windows-x64-setup.exe",
+              "Windows-x64-portable.zip",
+              "macOS-universal.dmg",
+              "macOS-universal.app.zip",
+          ]:
+              text = re.sub(
+                  rf"https://github\.com/{repo}/releases/(?:latest/download|download/v[^/]+)/ScreenPrompter-(?:v[^-]+-)?{re.escape(suffix)}",
+                  f"https://github.com/{repo}/releases/download/{tag}/ScreenPrompter-{tag}-{suffix}",
+                  text,
+              )
+          with open("README.md", "w", encoding="utf-8") as f:
+              f.write(text)
+          PY
+          if ! git diff --quiet README.md; then
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git add README.md
+            git commit -m "docs: update README download links to ${TAG} [skip ci]"
+            git push origin main
+          fi

@@ -1,6 +1,15 @@
 # 录屏提词器（Screen Prompter）
 
-跨平台桌面录屏提词工具（支持 **macOS** 与 **Windows**），基于 **Tauri v2 + React + Rust** 构建，极简轻量（macOS 完整包仅 ~10 MB）。
+跨平台桌面录屏提词工具（支持 **macOS** 与 **Windows**），基于 **Tauri v2 + React + Rust** 构建，极简轻量（macOS 完整包仅 ~13 MB）。
+
+## 一键下载
+
+| 平台 | 直接下载 | 说明 |
+| :--- | :--- | :--- |
+| **Windows 安装版（推荐）** | [下载 Windows-x64-setup.exe](https://github.com/OpenQGIS/screen-prompter/releases/latest/download/ScreenPrompter-Windows-x64-setup.exe) | 标准 NSIS 安装版，覆盖安装即可升级 |
+| **Windows 绿色便携版** | [下载 Windows-x64-portable.zip](https://github.com/OpenQGIS/screen-prompter/releases/latest/download/ScreenPrompter-Windows-x64-portable.zip) | 免安装绿色版，解压即用 |
+| **macOS 安装镜像（推荐）** | [下载 macOS-universal.dmg](https://github.com/OpenQGIS/screen-prompter/releases/latest/download/ScreenPrompter-macOS-universal.dmg) | Universal 通用包（Apple Silicon + Intel），打开拖入「应用程序」 |
+| **macOS 绿色应用包** | [下载 macOS-universal.app.zip](https://github.com/OpenQGIS/screen-prompter/releases/latest/download/ScreenPrompter-macOS-universal.app.zip) | 解压直接获得 `录屏提词器.app` |
 
 ## 核心特性
 
@@ -39,9 +48,12 @@ pnpm tauri dev
 pnpm tauri build
 ```
 
-## 跨平台自动构建（GitHub Actions）
+## 跨平台自动构建与发布（GitHub Actions）
 
-仓库已提供自动构建配置模板 [`docs/github-actions-build.yml`](docs/github-actions-build.yml)，在 GitHub 仓库网页端新建 `.github/workflows/build.yml` 并粘贴内容，即可一键同时构建 **macOS** 与 **Windows** 便携版产物。
+仓库已内置跨平台构建与发布工作流 [`.github/workflows/release.yml`](.github/workflows/release.yml)，支持自动编译并发布 **Windows (`.exe` + 便携 `.zip`)** 与 **macOS Universal (`.dmg` + `.app.zip`)**：
+
+- **触发门槛**：仅在推送版本号标签（如 `git tag v0.1.0 && git push origin v0.1.0`）或手动触发 `workflow_dispatch` 时运行；普通提交不会消耗 CI 额度。
+- **发布门槛**：自动校验 Tag 与 `src-tauri/tauri.conf.json` 版本号一致，且必须 **Windows + macOS 双平台全部编译成功** 才会创建 GitHub Release 并同步更新本 README 下载链接。
 
 ## 开源协议（License）
 
